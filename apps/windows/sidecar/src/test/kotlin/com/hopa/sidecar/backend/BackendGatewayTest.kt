@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -25,6 +26,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -299,6 +301,188 @@ class BackendGatewayTest {
         runCurrent()
     }
 
+    @Test
+    fun `a relayed approval allow true completes the ask`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(
+            link = link,
+            contentKey = contentKey,
+            run = { "never" },
+            deviceId = { "pc-1" },
+            phoneId = { "phone-1" },
+            clock = { 1_000 },
+            newId = { "task-1" },
+        )
+        gateway.attach()
+
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
+        runCurrent()
+
+        val sent = link.sent.single()
+        assertEquals("task.needs_approval", sent.type)
+        assertEquals("pc-1", sent.from)
+        assertEquals("phone-1", sent.to)
+        assertEquals("task-1", sent.task)
+        assertEquals(1_000, sent.ts)
+        assertEquals(approvalBody(), sent.body)
+
+        link.onReply!!.invoke(approvalResult(sent.task!!, allow = true))
+        assertTrue(ask.await())
+        assertEquals(0, gateway.pendingApprovalCount())
+    }
+
+    @Test
+    fun `a relayed approval allow false completes the ask false`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
+        runCurrent()
+
+        link.onReply!!.invoke(approvalResult(link.sent.single().task!!, allow = false))
+        assertFalse(ask.await())
+        assertEquals(0, gateway.pendingApprovalCount())
+    }
+
+    @Test
+    fun `a timeout returns false and clears the pending entry`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        assertFalse(gateway.askApproval(approvalBody(), timeoutMs = 100))
+        assertEquals(0, gateway.pendingApprovalCount())
+    }
+
+    @Test
+    fun `a progress or ack for the same task id does not complete the ask`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
+        runCurrent()
+        val task = link.sent.single().task!!
+
+        link.onReply!!.invoke(progressReply(task))
+        link.onReply!!.invoke(ackReply(task))
+        runCurrent()
+        assertFalse(ask.isCompleted, "progress/ack must not complete the ask")
+
+        // A real answer still completes it.
+        link.onReply!!.invoke(approvalResult(task, allow = true))
+        assertTrue(ask.await())
+    }
+
+    @Test
+    fun `a malformed approval body never completes the ask as allow`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        // approval missing
+        val missing = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+        link.onReply!!.invoke(result(link.sent.last().task!!, buildJsonObject { put("summary", "done") }))
+        assertFalse(missing.await())
+
+        // allow not a boolean (a string)
+        val stringy = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+        link.onReply!!.invoke(
+            result(
+                link.sent.last().task!!,
+                buildJsonObject { put("approval", buildJsonObject { put("allow", "true") }) },
+            ),
+        )
+        assertFalse(stringy.await())
+
+        // allow not a boolean (a number)
+        val numeric = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+        link.onReply!!.invoke(
+            result(
+                link.sent.last().task!!,
+                buildJsonObject { put("approval", buildJsonObject { put("allow", 1) }) },
+            ),
+        )
+        assertFalse(numeric.await())
+    }
+
+    @Test
+    fun `a send failure returns false and leaves no pending entry`() = runTest {
+        val link = FakeLink().apply { sendFailures = 1 }
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        assertFalse(gateway.askApproval(approvalBody(), timeoutMs = 100))
+        assertTrue(link.sent.isEmpty())
+        assertEquals(0, gateway.pendingApprovalCount())
+    }
+
+    @Test
+    fun `no phone returns false before sending`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { null })
+        gateway.attach()
+
+        assertFalse(gateway.askApproval(approvalBody(), timeoutMs = 100))
+        assertTrue(link.sent.isEmpty())
+        assertEquals(0, gateway.pendingApprovalCount())
+    }
+
+    private fun approvalBody(): JsonObject = buildJsonObject {
+        put("goal", "Pay the bill?")
+        put(
+            "approval",
+            buildJsonObject {
+                put("title", "Pay the bill?")
+                put("body", "The bank app is open.")
+                put("isPayment", true)
+                put("action", buildJsonObject { put("kind", "payment.pay") })
+            },
+        )
+    }
+
+    private fun approvalResult(task: String, allow: Boolean): BackendEnvelope = result(
+        task,
+        buildJsonObject {
+            put("approval", buildJsonObject { put("allow", allow) })
+            put("summary", if (allow) "approved" else "denied")
+        },
+    )
+
+    private fun progressReply(task: String): BackendEnvelope = BackendEnvelope(
+        id = "r-$task",
+        type = "task.progress",
+        ts = 1,
+        from = "phone-1",
+        to = "pc-1",
+        task = task,
+        body = buildJsonObject { put("note", "working") },
+    )
+
+    private fun ackReply(task: String): BackendEnvelope = BackendEnvelope(
+        id = "r-$task",
+        type = "task.ack",
+        ts = 1,
+        from = "phone-1",
+        to = "pc-1",
+        task = task,
+        body = buildJsonObject { put("state", "delivered") },
+    )
+
+    private fun result(task: String, body: JsonObject): BackendEnvelope = BackendEnvelope(
+        id = "r-$task",
+        type = "task.result",
+        ts = 1,
+        from = "phone-1",
+        to = "pc-1",
+        task = task,
+        body = body,
+    )
+
     private fun taskCreate(sealed: ByteArray, task: String = "task-1"): BackendEnvelope = BackendEnvelope(
         id = "m1",
         type = "task.create",
@@ -341,6 +525,7 @@ class BackendGatewayTest {
         override var onTask: (suspend (BackendEnvelope) -> Unit)? = null
         override var onDiagnostic: (suspend (BackendEnvelope) -> Unit)? = null
         override var onApproval: (suspend (BackendEnvelope) -> Unit)? = null
+        override var onReply: (suspend (BackendEnvelope) -> Unit)? = null
         val sent = mutableListOf<BackendEnvelope>()
         val acked = mutableListOf<BackendEnvelope>()
         var starts = 0

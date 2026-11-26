@@ -7,6 +7,7 @@ import com.hopa.sidecar.backend.GatewayStarter
 import com.hopa.sidecar.backend.QrPayload
 import com.hopa.sidecar.backend.backendContentKey
 import com.hopa.sidecar.protocol.Protocol
+import com.hopa.sidecar.protocol.Protocol.long
 import com.hopa.sidecar.protocol.Protocol.text
 import com.hopa.sidecar.protocol.Stdio
 import java.nio.file.Path
@@ -49,7 +50,37 @@ internal class BackendHandler(
         "backend.pair" -> handlePair(message)
         "backend.pair.cancel" -> handleCancel(message)
         "backend.status" -> handleStatus(message)
+        "gateway.approval.ask" -> handleApprovalAsk(message)
         else -> false
+    }
+
+    /**
+     * Asks the phone to approve one step. Runs on the backend scope so the
+     * (up to a couple of minutes) wait never blocks the stdin loop; the reply
+     * carries the phone's answer, or `allow:false, reason:"no-phone"` when there
+     * is no phone to ask. `timeoutMs` is clamped to [MIN_TIMEOUT_MS,
+     * MAX_TIMEOUT_MS] so a stray value cannot hang or race the loop.
+     */
+    private fun handleApprovalAsk(message: JsonObject): Boolean {
+        val id = message.text("id")
+        val request = message["request"] as? JsonObject ?: JsonObject(emptyMap())
+        val timeoutMs = clampTimeout(message.long("timeoutMs"))
+        scope.launch {
+            val allow = gateways.askApproval(request, timeoutMs)
+            if (allow == null) {
+                io.send(Protocol.gatewayApprovalAsk(id, allow = false, reason = "no-phone"))
+            } else {
+                io.send(Protocol.gatewayApprovalAsk(id, allow = allow))
+            }
+        }
+        return true
+    }
+
+    private fun clampTimeout(raw: Long?): Long = when {
+        raw == null -> DEFAULT_APPROVAL_TIMEOUT_MS
+        raw < MIN_TIMEOUT_MS -> MIN_TIMEOUT_MS
+        raw > MAX_TIMEOUT_MS -> MAX_TIMEOUT_MS
+        else -> raw
     }
 
     private fun handleStatus(message: JsonObject): Boolean {
@@ -117,5 +148,12 @@ internal class BackendHandler(
         pairingGate.finish()
         io.send(Protocol.backendPairCancelled(id, cancelled = hadJob))
         return true
+    }
+
+    private companion object {
+        /** The window waits 100 s for the phone; a missing timeout keeps that. */
+        const val DEFAULT_APPROVAL_TIMEOUT_MS = 100_000L
+        const val MIN_TIMEOUT_MS = 1_000L
+        const val MAX_TIMEOUT_MS = 120_000L
     }
 }

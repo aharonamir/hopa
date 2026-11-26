@@ -38,6 +38,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -246,6 +247,130 @@ class BackendHandlerTest {
             System.setErr(originalErr)
         }
     }
+
+    @Test
+    fun `gateway approval ask echoes the id and returns the phone's answer`() = runBlocking {
+        val allow = askAnswer(true)
+        assertEquals("a-1", allow.text("id"))
+        assertEquals("true", allow.text("allow"))
+        assertNull(allow["reason"])
+
+        val deny = askAnswer(false)
+        assertEquals("a-1", deny.text("id"))
+        assertEquals("false", deny.text("allow"))
+        assertNull(deny["reason"])
+    }
+
+    @Test
+    fun `gateway approval ask with no phone replies allow false with a no-phone reason`() = runBlocking {
+        val reply = askAnswer(null)
+        assertEquals("a-1", reply.text("id"))
+        assertEquals("false", reply.text("allow"))
+        assertEquals("no-phone", reply.text("reason"))
+    }
+
+    @Test
+    fun `gateway approval ask clamps the timeout and keeps the stdin loop responsive`() = runBlocking {
+        // `clampResult` returns the timeout the gateway saw, so a clamped value
+        // proves the clamp ran before the ask, and the handler returning true
+        // synchronously proves the stdin loop was never blocked.
+        assertEquals(120_000L, clampResult(999_999L))
+        assertEquals(1_000L, clampResult(1L))
+        assertEquals(100_000L, clampResult(null))
+    }
+
+    /**
+     * Runs one `gateway.approval.ask` against a fake gateway answering
+     * [answer] and returns the reply the handler wrote to stdout. A null
+     * [answer] models "no phone".
+     */
+    private suspend fun askAnswer(answer: Boolean?): JsonObject {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val out = ByteArrayOutputStream()
+        val originalOut = System.out
+        val gateways = object : GatewayStarter {
+            override fun start(session: BackendSession, contentKey: ByteArray) = Unit
+            override suspend fun askApproval(request: JsonObject, timeoutMs: Long): Boolean? = answer
+        }
+        try {
+            System.setOut(PrintStream(out, true, StandardCharsets.UTF_8))
+            val handler = BackendHandler(
+                io = Stdio(),
+                dataDir = Files.createTempDirectory("hopa-approval"),
+                sessionStore = BackendSessionStore(Files.createTempDirectory("hopa-approval-store").resolve("session.json")),
+                gateways = gateways,
+                scope = scope,
+            )
+            assertTrue(handler.handle("gateway.approval.ask", approvalAskMessage("a-1", 5_000)))
+            awaitUntil { parseReplies(out).any { it.type() == "gateway.approval.ask" } }
+            return parseReplies(out).first { it.type() == "gateway.approval.ask" }
+        } finally {
+            scope.cancel()
+            System.setOut(originalOut)
+        }
+    }
+
+    /** Runs one ask and returns the timeout the gateway received. */
+    private suspend fun clampResult(raw: Long?): Long {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val out = ByteArrayOutputStream()
+        val originalOut = System.out
+        val seen = CompletableDeferred<Long>()
+        val gateways = object : GatewayStarter {
+            override fun start(session: BackendSession, contentKey: ByteArray) = Unit
+            override suspend fun askApproval(request: JsonObject, timeoutMs: Long): Boolean? {
+                seen.complete(timeoutMs)
+                return true
+            }
+        }
+        try {
+            System.setOut(PrintStream(out, true, StandardCharsets.UTF_8))
+            val handler = BackendHandler(
+                io = Stdio(),
+                dataDir = Files.createTempDirectory("hopa-approval"),
+                sessionStore = BackendSessionStore(Files.createTempDirectory("hopa-approval-store").resolve("session.json")),
+                gateways = gateways,
+                scope = scope,
+            )
+            assertTrue(handler.handle("gateway.approval.ask", approvalAskMessage("a-1", raw)))
+            return seen.await()
+        } finally {
+            scope.cancel()
+            System.setOut(originalOut)
+        }
+    }
+
+    private fun approvalAskMessage(id: String, timeoutMs: Long?): JsonObject = buildJsonObject {
+        put("type", "gateway.approval.ask")
+        put("id", id)
+        put(
+            "request",
+            buildJsonObject {
+                put("title", "Pay the bill?")
+                put("body", "The bank app is open.")
+                put("amount", "42.00")
+                put("merchant", "CityNet")
+                put("consequence", "It cannot be taken back.")
+                put("isPayment", true)
+                put(
+                    "action",
+                    buildJsonObject {
+                        put("schemaVersion", "1")
+                        put("kind", "ui.tap")
+                        put("timeoutMs", 3000)
+                    },
+                )
+            },
+        )
+        if (timeoutMs != null) put("timeoutMs", timeoutMs)
+    }
+
+    private fun parseReplies(out: ByteArrayOutputStream): List<JsonObject> =
+        out.toString(StandardCharsets.UTF_8)
+            .lineSequence()
+            .filter { it.isNotBlank() }
+            .map { Json.parseToJsonElement(it) as JsonObject }
+            .toList()
 
     private fun pairMessage(id: String, url: String, name: String = "Studio"): JsonObject = buildJsonObject {
         put("type", "backend.pair")

@@ -5,9 +5,12 @@ import com.hopa.backend.link.BackendLink
 import com.hopa.backend.wire.BackendEnvelope
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -34,6 +37,8 @@ class BackendGateway(
     private val contentKey: ByteArray,
     private val run: suspend (goal: String) -> String,
     private val onDiagState: () -> JsonObject = { JsonObject(emptyMap()) },
+    private val deviceId: () -> String = { "" },
+    private val phoneId: () -> String? = { null },
     private val clock: () -> Long = System::currentTimeMillis,
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
@@ -43,13 +48,81 @@ class BackendGateway(
         }
     }
 
+    /** Approvals awaiting a phone answer, keyed by the task id we sent. */
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
     /** Points the link's delivery seams at this gateway. */
     fun attach() {
         link.onTask = { frame -> dispatch(frame) }
         // `diag.*` is plaintext and goal-less; the shared client keeps it off
         // the goal-bearing task handler so Android never turns it into a task.
         link.onDiagnostic = { frame -> dispatch(frame) }
+        // The phone's answer to an approval we asked arrives as a relayed
+        // `task.result`; route it to the waiter, never to the task handler.
+        link.onReply = { frame -> onReply(frame) }
     }
+
+    /**
+     * Puts one approval question to the phone and waits for its answer. The
+     * frame mirrors the window's `task.needs_approval`
+     * (`GatewayClient.Requests.cs`): the body is `{goal, approval}` and the
+     * decision comes back as a relayed `task.result` whose `body.approval.allow`
+     * is a JSON boolean. A missing phone, a send failure, a timeout and a
+     * malformed answer all deny — never allow.
+     */
+    suspend fun askApproval(body: JsonObject, timeoutMs: Long): Boolean {
+        val to = phoneId() ?: return false
+        val taskId = newId()
+        val deferred = CompletableDeferred<Boolean>()
+        pending[taskId] = deferred
+        try {
+            try {
+                link.send(
+                    BackendEnvelope(
+                        id = newId(),
+                        type = "task.needs_approval",
+                        ts = clock(),
+                        from = deviceId(),
+                        to = to,
+                        task = taskId,
+                        body = body,
+                    ),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Exception) {
+                warn("task.needs_approval task=$taskId send failed (${failed.javaClass.simpleName})")
+                return false
+            }
+            return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+        } finally {
+            pending.remove(taskId)
+        }
+    }
+
+    /**
+     * A relayed reply. Only a `task.result` carrying a JSON-boolean
+     * `body.approval.allow` is an approval answer; ack, progress, error and a
+     * malformed body never complete a pending ask as allow.
+     */
+    private fun onReply(frame: BackendEnvelope) {
+        if (frame.type != "task.result") return
+        val taskId = frame.task ?: return
+        val deferred = pending[taskId] ?: return
+        val allow = approvalAllow(frame.body) ?: return
+        deferred.complete(allow)
+    }
+
+    /** Null unless the body carries a JSON-boolean `approval.allow`. */
+    private fun approvalAllow(body: JsonObject): Boolean? {
+        val approval = body["approval"] as? JsonObject ?: return null
+        val allow = approval["allow"] as? JsonPrimitive ?: return null
+        if (allow.isString) return null
+        return allow.content.toBooleanStrictOrNull()
+    }
+
+    /** How many approval asks are still awaiting a phone answer. Visible for tests. */
+    internal fun pendingApprovalCount(): Int = pending.size
 
     /**
      * Handles one delivered frame and returns the reply to send, or null when

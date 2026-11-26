@@ -17,7 +17,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -36,6 +38,13 @@ internal fun interface GatewayStarter {
         phoneOnline = false,
         phoneDeviceId = null,
     )
+
+    /**
+     * Asks the phone to approve one step. Null means no live gateway or no
+     * online phone, so the caller falls back to the person at the PC. A stub
+     * never reaches a phone, so it reports no phone.
+     */
+    suspend fun askApproval(request: JsonObject, timeoutMs: Long): Boolean? = null
 }
 
 /**
@@ -72,11 +81,20 @@ internal class GatewayHost(
     @Volatile
     private var activeCredentials: BackendCredentials? = null
 
+    /** The gateway [start] built; null until then, so an ask answers no-phone. */
+    @Volatile
+    private var activeGateway: BackendGateway? = null
+
+    /** The phone id resolved for the current link; null when none is online. */
+    @Volatile
+    private var activePhoneId: String? = null
+
     @Synchronized
     override fun start(session: BackendSession, contentKey: ByteArray) {
         require(contentKey.size == CONTENT_KEY_BYTES) { "content key must be $CONTENT_KEY_BYTES bytes" }
         current?.cancel()
         activeSession = session
+        activePhoneId = null
         var credentials = BackendCredentials(
             deviceId = session.deviceId,
             householdId = session.householdId,
@@ -133,7 +151,10 @@ internal class GatewayHost(
                     put("runs", records.count())
                 }
             },
+            deviceId = { session.deviceId },
+            phoneId = { activePhoneId },
         )
+        activeGateway = gateway
         // A fresh supervisor per start: stopping one gateway must not cancel the
         // scope the next one runs in. The state collector lives in the same
         // scope, so replacing a link also stops the old one reporting.
@@ -145,7 +166,9 @@ internal class GatewayHost(
                 session = session,
                 resolvePhone = { peers ->
                     val current = activeCredentials
-                    if (current == null) null else phones.phoneId(current.gatewayUrl, current.accessToken, peers)
+                    val phone = if (current == null) null else phones.phoneId(current.gatewayUrl, current.accessToken, peers)
+                    activePhoneId = phone
+                    phone
                 },
                 config = config,
                 onStatus = onStatus,
@@ -167,6 +190,33 @@ internal class GatewayHost(
         }
         return gatewayStatus(session, state, phoneId)
     }
+
+    /**
+     * Asks the phone to approve one step. Reuses [status] for the phone
+     * resolution — no separate peer filter — and returns null when the gateway
+     * is not live or no phone is online, so the caller falls back to the person
+     * at the PC. The `request` carries the fields the window's approval dialog
+     * shows; it becomes the frame's `approval`, with its `title` as the goal.
+     */
+    override suspend fun askApproval(request: JsonObject, timeoutMs: Long): Boolean? {
+        val gateway = activeGateway ?: return null
+        val status = status()
+        val phone = status.phoneDeviceId
+        if (!status.online || phone == null) return null
+        activePhoneId = phone
+        val body = buildJsonObject {
+            put("goal", titleOf(request))
+            put("approval", request)
+        }
+        return gateway.askApproval(body, timeoutMs)
+    }
+
+    private fun titleOf(request: JsonObject): String =
+        (request["title"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+            ?: "approve this action"
 
     private companion object {
         const val CONTENT_KEY_BYTES = 32

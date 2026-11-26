@@ -452,6 +452,18 @@ object Protocol {
         status.phoneDeviceId?.let { put("phoneDeviceId", it) }
     }
 
+    /**
+     * The reply to `gateway.approval.ask`: the phone's answer, or an explicit
+     * no-phone denial. `reason` names why the phone was never asked, so the
+     * caller can tell "the phone said no" from "there was no phone".
+     */
+    fun gatewayApprovalAsk(id: String, allow: Boolean, reason: String? = null): JsonObject = buildJsonObject {
+        put("type", "gateway.approval.ask")
+        put("id", id)
+        put("allow", allow)
+        if (reason != null) put("reason", reason)
+    }
+
     fun deviceRequest(id: String, op: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =
         buildJsonObject {
             put("type", "device.request")
@@ -478,4 +490,6 @@ object Protocol {
     fun JsonObject.text(key: String): String = this[key]?.jsonPrimitive?.contentOrNull.orEmpty()
 
     fun JsonObject.int(key: String): Int? = this[key]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+
+    fun JsonObject.long(key: String): Long? = this[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
 }
