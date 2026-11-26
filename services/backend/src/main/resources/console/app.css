@@ -629,6 +629,31 @@ select.field-input {
   color: var(--paper);
 }
 
+/* -- link-styled submit (the top-bar "Sign out") -- */
+
+.topbar-meta .sign-out {
+  display: inline-flex;
+}
+
+.link-button {
+  appearance: none;
+  -webkit-appearance: none;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: var(--accent-ink);
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.link-button:hover,
+.link-button:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 /* -- danger zone -- */
 
 .danger-zone {

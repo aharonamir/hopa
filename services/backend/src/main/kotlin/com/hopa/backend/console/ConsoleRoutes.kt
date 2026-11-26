@@ -136,6 +136,32 @@ fun Application.consoleRoutes(config: ServerConfig) {
             }
         }
 
+        post("/console/sign-out") {
+            call.consoleAdminOrRedirect(config) ?: return@post
+            // The same login-CSRF guard as sign-in and account removal: a
+            // cross-site post must never clear this browser's admin session.
+            if (call.crossSite()) {
+                call.respond(HttpStatusCode.Forbidden)
+                return@post
+            }
+            // Expire the cookie in place: same name/path/scope as sign-in, zero
+            // max-age so the browser drops it immediately. A POST, not a GET, so
+            // a link or prefetch can never clear the session.
+            call.response.cookies.append(
+                Cookie(
+                    name = "hopa_admin",
+                    value = "",
+                    path = "/",
+                    maxAge = 0,
+                    secure = true,
+                    httpOnly = true,
+                    extensions = mapOf("SameSite" to "Strict"),
+                ),
+            )
+            call.response.headers.append(HttpHeaders.Location, "/console/sign-in")
+            call.respond(HttpStatusCode.SeeOther)
+        }
+
         get("/console") {
             val admin = call.consoleAdminOrRedirect(config) ?: return@get
             call.respondHtml(

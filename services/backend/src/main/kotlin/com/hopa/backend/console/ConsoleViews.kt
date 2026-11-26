@@ -406,7 +406,12 @@ object ConsoleViews {
                         span("sep") { +"·" }
                         span { +shell.adminEmail }
                         span("sep") { +"·" }
-                        a(href = "/console/sign-out") { +"Sign out" }
+                        form(action = "/console/sign-out", method = FormMethod.post, classes = "sign-out") {
+                            input(type = InputType.submit) {
+                                classes = setOf("link-button")
+                                value = "Sign out"
+                            }
+                        }
                     }
                 }
             }

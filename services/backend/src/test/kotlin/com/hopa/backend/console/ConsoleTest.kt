@@ -141,7 +141,7 @@ class ConsoleTest {
 
     /** A unique E.164 phone whose last four digits are `4567`. */
     private fun uniquePhone(): String =
-        "+9725" + (1..4).joinToString("") { random.nextInt(10).toString() } + "4567"
+        "+9725" + (1..7).joinToString("") { random.nextInt(10).toString() } + "4567"
 
     /** A verified account linked to an owner member of a household of one. */
     private fun seedAccountHousehold(
@@ -814,6 +814,53 @@ class ConsoleTest {
         assertEquals(0, taskCount(fixture.householdId))
     }
 
+    // -- sign out ------------------------------------------------------------
+
+    @Test
+    fun `an authenticated sign-out clears the cookie and redirects to sign-in`() = testApplication {
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val response = client.post("/console/sign-out") {
+            header("Cookie", "hopa_admin=${admin.token}")
+        }
+
+        assertEquals(HttpStatusCode.SeeOther, response.status)
+        assertEquals("/console/sign-in", response.headers[HttpHeaders.Location])
+
+        val setCookie = response.headers[HttpHeaders.SetCookie]
+        assertNotNull(setCookie)
+        assertTrue(setCookie!!.contains("hopa_admin="), setCookie)
+        assertTrue(setCookie.contains("Max-Age=0"), setCookie)
+        assertTrue(setCookie.contains("HttpOnly"), setCookie)
+        assertTrue(setCookie.contains("Secure"), setCookie)
+        assertTrue(setCookie.contains("SameSite=Strict"), setCookie)
+        assertTrue(setCookie.contains("Path=/"), setCookie)
+    }
+
+    @Test
+    fun `a cross-site sign-out is refused and the cookie stays`() = testApplication {
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val response = client.post("/console/sign-out") {
+            header("Cookie", "hopa_admin=${admin.token}")
+            header("Origin", "https://evil.example")
+        }
+
+        assertEquals(HttpStatusCode.Forbidden, response.status)
+        assertFalse(response.headers.contains(HttpHeaders.SetCookie), "a cross-site sign-out must not clear the cookie")
+    }
+
+    @Test
+    fun `an unauthenticated sign-out redirects to sign-in`() = testApplication {
+        application { module(config()) }
+
+        val response = client.post("/console/sign-out")
+        assertEquals(HttpStatusCode.Found, response.status)
+        assertEquals("/console/sign-in", response.headers[HttpHeaders.Location])
+    }
+
     // -- shell and assets ----------------------------------------------------
 
     @Test
@@ -865,7 +912,8 @@ class ConsoleTest {
             assertTrue(html.contains("href=\"/console/lookup\""), "$path: Households rail link")
             assertTrue(html.contains("href=\"/console/phones\""), "$path: Devices rail link")
             assertTrue(html.contains("aria-current=\"page\""), "$path: active rail item")
-            assertTrue(html.contains("Sign out"), "$path: sign out")
+            assertTrue(html.contains("action=\"/console/sign-out\""), "$path: sign-out form")
+            assertTrue(html.contains("Sign out"), "$path: sign-out label")
         }
     }
 
