@@ -17,6 +17,14 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
+ * The one gateway operation the pairing flow needs. [GatewayHost] is the real
+ * implementation; tests inject a stub so a pairing never touches the network.
+ */
+internal fun interface GatewayStarter {
+    fun start(session: BackendSession, contentKey: ByteArray)
+}
+
+/**
  * Builds and starts the gateway from a stored session.
  *
  * Both the boot path and the `backend.pair` command go through this one helper,
@@ -29,11 +37,11 @@ internal class GatewayHost(
     private val sessionStore: BackendSessionStore,
     private val runner: EngineTaskRunner,
     private val scope: CoroutineScope,
-) {
+) : GatewayStarter {
     private var current: CoroutineScope? = null
 
     @Synchronized
-    fun start(session: BackendSession, contentKey: ByteArray) {
+    override fun start(session: BackendSession, contentKey: ByteArray) {
         require(contentKey.size == CONTENT_KEY_BYTES) { "content key must be $CONTENT_KEY_BYTES bytes" }
         current?.cancel()
         var credentials = BackendCredentials(

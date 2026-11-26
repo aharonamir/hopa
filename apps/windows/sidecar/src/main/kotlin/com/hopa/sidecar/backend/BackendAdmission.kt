@@ -9,6 +9,7 @@ import com.hopa.backend.pairing.X25519Keys
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.Base64
 import kotlinx.coroutines.delay
 
@@ -26,6 +27,23 @@ data class AdmissionResult(
 }
 
 /**
+ * What a host UI needs to show the pairing QR: the link to scan, the rendered
+ * PNG, the PC's fingerprint, and the moment the session stops accepting a
+ * vouch. The link and PNG are live secrets until the session ends; never log
+ * them.
+ */
+data class QrPayload(
+    val link: String,
+    val png: ByteArray,
+    val fingerprint: String,
+    val expiresAt: String, // ISO-8601 UTC instant
+) {
+    /** The link and PNG are the session's secret; never print them. */
+    override fun toString(): String =
+        "QrPayload(link=<redacted>, png=<redacted>, fingerprint=$fingerprint, expiresAt=$expiresAt)"
+}
+
+/**
  * The PC side of admission. Generates its X25519 key, mints a pending session,
  * shows the QR to a phone, polls until the phone vouches, then claims and
  * unwraps the household key with the vouching phone's public key.
@@ -40,6 +58,7 @@ class BackendAdmission(
     private val dataDir: Path,
     private val clientFor: (String) -> CorePairing = { CorePairing(it) },
     private val out: (String) -> Unit = { System.err.println(it) },
+    private val qr: ((QrPayload) -> Unit)? = null,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     private val now: () -> Long = System::currentTimeMillis,
     private val store: BackendSessionStore = BackendSessionStore(dataDir.resolve(SESSION_FILE)),
@@ -65,6 +84,14 @@ class BackendAdmission(
             out(QrRender.blocks(matrix))
             out("fingerprint: ${fingerprint(publicKey)}")
             QrRender.writePng(matrix, qrPath)
+            qr?.invoke(
+                QrPayload(
+                    link = pending.qr,
+                    png = QrRender.png(matrix),
+                    fingerprint = fingerprint(publicKey),
+                    expiresAt = Instant.ofEpochMilli(now() + DEADLINE_MS).toString(),
+                ),
+            )
 
             awaitVouch(client, pending.secret)
 

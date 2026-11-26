@@ -13,11 +13,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.util.Base64
 import com.hopa.sidecar.turn.TurnOutcome
 import com.hopa.sidecar.store.HandoffTask
 import com.hopa.sidecar.store.HistoryEntry
 import com.hopa.sidecar.store.UsageStats
 import com.hopa.sidecar.capabilities.CapabilitiesSummary
+import com.hopa.sidecar.backend.QrPayload
 import com.hopa.agent.recipe.Recipe
 import com.hopa.stores.Skill
 import com.hopa.stores.Profile
@@ -393,10 +395,44 @@ object Protocol {
     }
 
     /** The reply to `backend.pair`; never carries a secret, key or token. */
-    fun backendPair(ok: Boolean, error: String? = null): JsonObject = buildJsonObject {
+    fun backendPair(id: String, accepted: Boolean, error: String? = null): JsonObject = buildJsonObject {
         put("type", "backend.pair")
+        put("id", id)
+        put("accepted", accepted)
+        if (error != null) put("error", error)
+    }
+
+    /**
+     * The QR for a live pairing, as an event. The link and the PNG are the
+     * session's secret until a phone vouches; they are never logged.
+     */
+    fun backendQr(payload: QrPayload): JsonObject = buildJsonObject {
+        put("type", "backend.qr")
+        put("link", payload.link)
+        put("png", Base64.getEncoder().encodeToString(payload.png))
+        put("fingerprint", payload.fingerprint)
+        put("expiresAt", payload.expiresAt)
+    }
+
+    /** The terminal outcome of a pairing, as an event; identifiers only. */
+    fun backendPairResult(
+        ok: Boolean,
+        deviceId: String? = null,
+        householdId: String? = null,
+        error: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("type", "backend.pair.result")
         put("ok", ok)
-        if (!ok) put("error", error ?: "unknown")
+        if (deviceId != null) put("deviceId", deviceId)
+        if (householdId != null) put("householdId", householdId)
+        if (error != null) put("error", error)
+    }
+
+    /** The reply to `backend.pair.cancel`; cancelled names whether a job was live. */
+    fun backendPairCancelled(id: String, cancelled: Boolean): JsonObject = buildJsonObject {
+        put("type", "backend.pair.cancel")
+        put("id", id)
+        put("cancelled", cancelled)
     }
 
     fun deviceRequest(id: String, op: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =

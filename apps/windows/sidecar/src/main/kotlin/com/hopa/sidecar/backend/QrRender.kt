@@ -4,6 +4,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.common.BitMatrix
 import com.google.zxing.qrcode.QRCodeWriter
 import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFileAttributeView
@@ -46,8 +47,12 @@ object QrRender {
         }
     }
 
-    /** Writes the matrix as a black-on-white PNG, scaled for screen scanning. */
-    fun writePng(matrix: BitMatrix, path: Path, scale: Int = 8) {
+    /**
+     * The matrix as a black-on-white PNG, scaled for screen scanning. The bytes
+     * are the same ones [writePng] puts on disk, so the window can show the QR
+     * without a second renderer.
+     */
+    fun png(matrix: BitMatrix, scale: Int = 8): ByteArray {
         require(scale > 0) { "scale must be positive" }
         val image = BufferedImage(
             matrix.width * scale,
@@ -60,8 +65,15 @@ object QrRender {
                 image.setRGB(x, y, if (dark) BLACK else WHITE)
             }
         }
+        val bytes = ByteArrayOutputStream()
+        ImageIO.write(image, "png", bytes)
+        return bytes.toByteArray()
+    }
+
+    /** Writes the matrix as a black-on-white PNG, scaled for screen scanning. */
+    fun writePng(matrix: BitMatrix, path: Path, scale: Int = 8) {
         path.parent?.let { Files.createDirectories(it) }
-        ImageIO.write(image, "png", path.toFile())
+        Files.write(path, png(matrix, scale))
         ownerOnly(path)
     }
 

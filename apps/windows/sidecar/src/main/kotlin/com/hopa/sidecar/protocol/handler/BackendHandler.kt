@@ -3,7 +3,8 @@ package com.hopa.sidecar.protocol.handler
 import com.hopa.sidecar.PairingGate
 import com.hopa.sidecar.backend.BackendAdmission
 import com.hopa.sidecar.backend.BackendSessionStore
-import com.hopa.sidecar.backend.GatewayHost
+import com.hopa.sidecar.backend.GatewayStarter
+import com.hopa.sidecar.backend.QrPayload
 import com.hopa.sidecar.backend.backendContentKey
 import com.hopa.sidecar.protocol.Protocol
 import com.hopa.sidecar.protocol.Protocol.text
@@ -11,15 +12,18 @@ import com.hopa.sidecar.protocol.Stdio
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
 /**
  * Pairing this PC with the gateway.
  *
- * It polls and prints the QR on stderr, so it runs on its own scope and never
- * blocks the stdin loop; the reply carries identifiers only. Only one admission
- * runs at a time: a second command while the first is unresolved is refused
+ * `backend.pair` replies immediately with whether the admission was accepted,
+ * then runs the (up to five-minute) admission on the backend scope; the QR and
+ * the outcome arrive as `backend.qr` and `backend.pair.result` events. A
+ * `backend.pair.cancel` cancels the running admission. Only one admission runs
+ * at a time: a second command while the first is unresolved is refused
  * immediately, so two sessions are never minted and the store is never written
  * twice.
  */
@@ -27,43 +31,71 @@ internal class BackendHandler(
     private val io: Stdio,
     private val dataDir: Path,
     private val sessionStore: BackendSessionStore,
-    private val gateways: GatewayHost,
+    private val gateways: GatewayStarter,
     private val scope: CoroutineScope,
     private val pairingGate: PairingGate = PairingGate(),
+    private val admissionFor: (sink: (QrPayload) -> Unit) -> BackendAdmission =
+        { sink -> BackendAdmission(dataDir, qr = sink) },
 ) : MessageHandler {
-    override fun handle(type: String, message: JsonObject): Boolean {
-        if (type != "backend.pair") return false
+    @Volatile
+    private var job: Job? = null
+
+    override fun handle(type: String, message: JsonObject): Boolean = when (type) {
+        "backend.pair" -> handlePair(message)
+        "backend.pair.cancel" -> handleCancel(message)
+        else -> false
+    }
+
+    private fun handlePair(message: JsonObject): Boolean {
+        val id = message.text("id")
         val url = message.text("url").trim()
         val name = message.text("name").trim().ifBlank { "Windows PC" }
         if (!pairingGate.tryStart()) {
-            io.send(Protocol.backendPair(ok = false, error = "already pairing"))
+            io.send(Protocol.backendPair(id, accepted = false, error = "already pairing"))
             return true
         }
-        scope.launch {
+        if (url.isBlank()) {
+            io.send(Protocol.backendPair(id, accepted = false, error = "IllegalArgumentException"))
+            pairingGate.finish()
+            return true
+        }
+        io.send(Protocol.backendPair(id, accepted = true))
+        job = scope.launch {
             try {
-                val reply = if (url.isBlank()) {
-                    Protocol.backendPair(ok = false, error = "IllegalArgumentException")
-                } else {
-                    try {
-                        BackendAdmission(dataDir).admit(url, name)
-                        val saved = sessionStore.load()
-                            ?: throw IllegalStateException("admission did not store a session")
-                        val key = backendContentKey(saved)
-                            ?: throw IllegalStateException("admission stored an invalid content key")
-                        gateways.start(saved, key)
-                        Protocol.backendPair(ok = true)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failed: Exception) {
-                        io.log("backend pairing failed (${failed.javaClass.simpleName})")
-                        Protocol.backendPair(ok = false, error = failed.javaClass.simpleName)
-                    }
-                }
-                io.send(reply)
+                admissionFor { payload -> io.send(Protocol.backendQr(payload)) }.admit(url, name)
+                val saved = sessionStore.load()
+                    ?: throw IllegalStateException("admission did not store a session")
+                val key = backendContentKey(saved)
+                    ?: throw IllegalStateException("admission stored an invalid content key")
+                gateways.start(saved, key)
+                io.send(
+                    Protocol.backendPairResult(
+                        ok = true,
+                        deviceId = saved.deviceId,
+                        householdId = saved.householdId,
+                    ),
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Exception) {
+                io.log("backend pairing failed (${failed.javaClass.simpleName})")
+                io.send(Protocol.backendPairResult(ok = false, error = failed.javaClass.simpleName))
             } finally {
                 pairingGate.finish()
+                job = null
             }
         }
+        return true
+    }
+
+    private fun handleCancel(message: JsonObject): Boolean {
+        val id = message.text("id")
+        val running = job
+        val hadJob = running != null
+        running?.cancel()
+        pairingGate.finish()
+        io.send(Protocol.backendPairCancelled(id, cancelled = hadJob))
+        job = null
         return true
     }
 }

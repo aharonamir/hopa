@@ -1,0 +1,329 @@
+package com.hopa.sidecar.protocol.handler
+
+import com.hopa.backend.crypto.KeyWrap
+import com.hopa.backend.pairing.X25519Keys
+import com.hopa.sidecar.backend.BackendAdmission
+import com.hopa.sidecar.backend.BackendSession
+import com.hopa.sidecar.backend.BackendSessionStore
+import com.hopa.sidecar.backend.GatewayStarter
+import com.hopa.sidecar.protocol.Protocol.text
+import com.hopa.sidecar.protocol.Protocol.type
+import com.hopa.sidecar.protocol.Stdio
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+/**
+ * The pairing command end to end through the handler: the immediate accept
+ * reply, the QR and result events, the one-at-a-time gate, cancellation, and
+ * the rule that no log line ever carries the pairing link. The admission runs
+ * against a loopback [FakeBackend] (no external network), and the gateway is a
+ * stub behind [GatewayStarter], so nothing here opens a socket.
+ */
+class BackendHandlerTest {
+    @Test
+    fun `backend pair replies accepted with the id before the admission finishes`() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        Harness(vouched = false, sleep = { release.await() }).use { harness ->
+            assertTrue(harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url())))
+
+            // The accept reply is sent synchronously, before the admission runs.
+            val accept = harness.messages.first { it.type() == "backend.pair" }
+            assertEquals("p-1", accept.text("id"))
+            assertEquals("true", accept.text("accepted"))
+            assertTrue(harness.messages.none { it.type() == "backend.pair.result" })
+        }
+    }
+
+    @Test
+    fun `the admission emits a backend qr event whose png is a real PNG`() = runBlocking {
+        Harness(vouched = true, sleep = { }).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+
+            awaitUntil { harness.messages.any { it.type() == "backend.qr" } }
+            val qr = harness.messages.first { it.type() == "backend.qr" }
+            assertEquals("hopa://pair?v=1&s=secret-1&u=wss://example.test/v1/gateway", qr.text("link"))
+            assertTrue(qr.text("fingerprint").isNotBlank())
+            assertTrue(qr.text("expiresAt").isNotBlank())
+
+            val png = Base64.getDecoder().decode(qr.text("png"))
+            assertTrue(png.size > 8)
+            assertArrayEquals(
+                byteArrayOf(0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte()),
+                png.copyOfRange(0, 4),
+            )
+        }
+    }
+
+    @Test
+    fun `success emits backend pair result with the device and household ids`() = runBlocking {
+        Harness(vouched = true, sleep = { }).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+
+            awaitUntil { harness.messages.any { it.type() == "backend.pair.result" } }
+            val result = harness.messages.first { it.type() == "backend.pair.result" }
+            assertEquals("true", result.text("ok"))
+            assertEquals("d1", result.text("deviceId"))
+            assertEquals("h1", result.text("householdId"))
+
+            assertEquals(1, harness.startedSessions.size)
+            assertEquals("d1", harness.startedSessions.single().deviceId)
+            assertEquals("h1", harness.startedSessions.single().householdId)
+        }
+    }
+
+    @Test
+    fun `a failed admission emits backend pair result with an error class name`() = runBlocking {
+        Harness(vouched = false, sleep = { }, failMint = true).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+
+            awaitUntil { harness.messages.any { it.type() == "backend.pair.result" } }
+            val result = harness.messages.first { it.type() == "backend.pair.result" }
+            assertEquals("false", result.text("ok"))
+            assertEquals("IllegalStateException", result.text("error"))
+            assertTrue(harness.startedSessions.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a second pair is refused while one runs and accepted after it finishes`() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        Harness(vouched = false, sleep = { release.await() }).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+            harness.handler.handle("backend.pair", pairMessage("p-2", harness.backend.url()))
+
+            val refused = harness.messages.first { it.type() == "backend.pair" && it.text("id") == "p-2" }
+            assertEquals("false", refused.text("accepted"))
+            assertEquals("already pairing", refused.text("error"))
+
+            // Let the first admission vouch and finish, which frees the gate.
+            harness.backend.vouched = true
+            release.complete(Unit)
+            awaitUntil { harness.messages.any { it.type() == "backend.pair.result" } }
+
+            harness.handler.handle("backend.pair", pairMessage("p-3", harness.backend.url()))
+            val accepted = harness.messages.first { it.type() == "backend.pair" && it.text("id") == "p-3" }
+            assertEquals("true", accepted.text("accepted"))
+        }
+    }
+
+    @Test
+    fun `cancelling mid-admission reports cancelled and emits no result`() = runBlocking {
+        val release = CompletableDeferred<Unit>() // never completed; the admission stays live
+        Harness(vouched = false, sleep = { release.await() }).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+            harness.handler.handle("backend.pair.cancel", cancelMessage("p-1"))
+
+            val cancelled = harness.messages.first { it.type() == "backend.pair.cancel" }
+            assertEquals("p-1", cancelled.text("id"))
+            assertEquals("true", cancelled.text("cancelled"))
+            assertTrue(harness.messages.none { it.type() == "backend.pair.result" })
+            assertTrue(harness.startedSessions.isEmpty())
+
+            // The gate is released synchronously by cancel.
+            harness.handler.handle("backend.pair", pairMessage("p-2", harness.backend.url()))
+            val accepted = harness.messages.first { it.type() == "backend.pair" && it.text("id") == "p-2" }
+            assertEquals("true", accepted.text("accepted"))
+        }
+    }
+
+    @Test
+    fun `no log line carries the pairing link`() = runBlocking {
+        Harness(vouched = true, sleep = { }).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+            awaitUntil { harness.messages.any { it.type() == "backend.pair.result" } }
+
+            // The link rides the protocol channel (stdout), never the log (stderr).
+            assertTrue(harness.messages.any { it.type() == "backend.qr" && it.text("link").contains("hopa://pair") })
+            assertFalse(harness.logText.contains("hopa://pair"))
+            assertFalse(harness.logText.contains("secret-1"))
+            assertFalse(harness.logText.contains("a1"))
+        }
+    }
+
+    private fun pairMessage(id: String, url: String, name: String = "Studio"): JsonObject = buildJsonObject {
+        put("type", "backend.pair")
+        put("id", id)
+        put("url", url)
+        put("name", name)
+    }
+
+    private fun cancelMessage(id: String): JsonObject = buildJsonObject {
+        put("type", "backend.pair.cancel")
+        put("id", id)
+    }
+
+    private suspend fun awaitUntil(timeoutMs: Long = 10_000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            delay(10)
+        }
+        throw AssertionError("condition not met within ${timeoutMs}ms")
+    }
+
+    /**
+     * Wires the handler to a fake backend and a stub gateway, and captures the
+     * protocol channel (stdout) and the log channel (stderr). The admission's
+     * own headless output is dropped, so the log capture holds only what the
+     * handler itself writes.
+     */
+    private class Harness(
+        private val vouched: Boolean,
+        private val sleep: suspend (Long) -> Unit,
+        private val failMint: Boolean = false,
+    ) : AutoCloseable {
+        val backend = FakeBackend(failMint).apply { start() }
+        private val dataDir = Files.createTempDirectory("hopa-handler")
+        private val sessionStore = BackendSessionStore(dataDir.resolve("backend-session.json"))
+        val startedSessions = mutableListOf<BackendSession>()
+        private val gateways = GatewayStarter { session, _ -> startedSessions += session }
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        private val outBuffer = ByteArrayOutputStream()
+        private val errBuffer = ByteArrayOutputStream()
+        private val outStream = PrintStream(outBuffer, true, StandardCharsets.UTF_8)
+        private val errStream = PrintStream(errBuffer, true, StandardCharsets.UTF_8)
+        private val originalOut = System.out
+        private val originalErr = System.err
+
+        init {
+            backend.vouched = vouched
+            System.setOut(outStream)
+            System.setErr(errStream)
+        }
+
+        val handler = BackendHandler(
+            io = Stdio(),
+            dataDir = dataDir,
+            sessionStore = sessionStore,
+            gateways = gateways,
+            scope = scope,
+            admissionFor = { sink ->
+                BackendAdmission(dataDir, out = { }, qr = sink, sleep = sleep, store = sessionStore)
+            },
+        )
+
+        val messages: List<JsonObject>
+            get() = synchronized(outStream) {
+                outBuffer.toString(StandardCharsets.UTF_8)
+                    .lineSequence()
+                    .filter { it.isNotBlank() }
+                    .map { Json.parseToJsonElement(it) as JsonObject }
+                    .toList()
+            }
+
+        val logText: String get() = synchronized(errStream) { errBuffer.toString(StandardCharsets.UTF_8) }
+
+        override fun close() {
+            scope.cancel()
+            System.setOut(originalOut)
+            System.setErr(originalErr)
+            backend.close()
+        }
+    }
+
+    /**
+     * Plays the backend over loopback. The claim response wraps the household
+     * content key with the real [KeyWrap] for the PC key read out of the mint,
+     * exactly as the phone would, so the admission's unwrap succeeds.
+     */
+    private class FakeBackend(private val failMint: Boolean = false) {
+        private val contentKey = KeyWrap.generateContentKey()
+        private val phonePrivate = X25519Keys.generatePrivateKey()
+        private val phonePublic = X25519Keys.publicKeyBytes(phonePrivate)
+        private val qr = "hopa://pair?v=1&s=secret-1&u=wss://example.test/v1/gateway"
+        private val server = MockWebServer()
+        private var pcPublicKey = ByteArray(0)
+
+        @Volatile
+        var vouched = false
+
+        fun start() {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/v1/pair/pending" -> {
+                        pcPublicKey = Base64.getUrlDecoder().decode(
+                            Json.parseToJsonElement(request.body.readUtf8()).jsonObject["publicKey"]!!
+                                .jsonPrimitive.content,
+                        )
+                        json(
+                            201,
+                            buildJsonObject {
+                                put("sessionId", "sid")
+                                put("secret", "secret-1")
+                                put("qr", if (failMint) "" else qr)
+                                put("expiresAt", "2026-11-17T00:05:00Z")
+                            },
+                        )
+                    }
+
+                    "/v1/pair/pending/resolve" -> json(
+                        200,
+                        buildJsonObject {
+                            put("sessionId", "sid")
+                            put("state", if (vouched) "vouched" else "pending")
+                            put("name", "Studio")
+                            put("platform", "windows")
+                            put("publicKey", base64Url(pcPublicKey))
+                            put("fingerprint", "00000000")
+                            put("expiresAt", "2026-11-17T00:05:00Z")
+                        },
+                    )
+
+                    "/v1/pair/claim" -> {
+                        val wrap = KeyWrap.wrapForDevice(contentKey, pcPublicKey, phonePrivate)
+                        json(
+                            201,
+                            buildJsonObject {
+                                put("deviceId", "d1")
+                                put("householdId", "h1")
+                                put("accessToken", "a1")
+                                put("refreshToken", "r1")
+                                put("expiresAt", "2026-11-17T00:15:00Z")
+                                put("wrappedKey", base64Url(wrap))
+                                put("voucherPublicKey", base64Url(phonePublic))
+                            },
+                        )
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+        }
+
+        fun url() = "ws://${server.hostName}:${server.port}/v1/gateway"
+        fun close() = server.shutdown()
+
+        private fun json(code: Int, body: JsonObject) =
+            MockResponse().setResponseCode(code).setBody(body.toString())
+
+        private fun base64Url(bytes: ByteArray): String =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+}

@@ -22,7 +22,7 @@ class ProtocolFamilyTest {
             "ready" to Protocol.ready(),
             "log" to Protocol.log("hello"),
             "session" to Protocol.session("token", "refresh"),
-            "backend.pair" to Protocol.backendPair(true),
+            "backend.pair" to Protocol.backendPair("pair-1", accepted = true),
             "configured" to Protocol.configured("c-1", false, "openai"),
             "turn.end" to Protocol.turnEnd(
                 id = "t-1",
@@ -75,7 +75,7 @@ class ProtocolFamilyTest {
             "browser.request" to Protocol.browserRequest("b-1", "read") {},
         )
 
-        val withoutId = setOf("ready", "log", "session", "backend.pair")
+        val withoutId = setOf("ready", "log", "session")
         for ((type, message) in cases) {
             assertEquals(type, message.text("type"), "$type envelope changed")
             if (type !in withoutId) {
