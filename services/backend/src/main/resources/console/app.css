@@ -346,6 +346,9 @@ a:hover {
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
   padding: 16px;
+  /* A card holding a .table-wrap must be able to shrink to its container; the
+     table scrolls inside .table-wrap, never the page. */
+  min-width: 0;
 }
 
 .pane-grid {
@@ -359,6 +362,9 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  /* Grid items default to min-width:auto; allow them to shrink below a table's
+     640px min-width so the card scrolls instead of widening the page. */
+  min-width: 0;
 }
 
 .pane-8 {
@@ -710,6 +716,9 @@ select.field-input {
 @media (max-width: 900px) {
   .shell {
     flex-direction: column;
+    /* A column flex container's cross axis is horizontal; flex-start would let
+       .main size to its max-content and push the page wider than the viewport. */
+    align-items: stretch;
   }
 
   .rail {
