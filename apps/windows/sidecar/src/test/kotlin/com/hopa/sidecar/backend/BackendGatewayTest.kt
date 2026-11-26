@@ -326,7 +326,9 @@ class BackendGatewayTest {
         assertEquals(1_000, sent.ts)
         assertEquals(approvalBody(), sent.body)
 
-        link.onReply!!.invoke(approvalResult(sent.task!!, allow = true))
+        // The server reassigns the task id (acceptance ack), then the phone answers.
+        link.onReply!!.invoke(serverAck("srv-1"))
+        link.onReply!!.invoke(approvalResult("srv-1", allow = true))
         assertTrue(ask.await())
         assertFalse(gateway.hasPendingApproval())
     }
@@ -340,29 +342,47 @@ class BackendGatewayTest {
         val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
         runCurrent()
 
-        link.onReply!!.invoke(approvalResult(link.sent.single().task!!, allow = false))
+        link.onReply!!.invoke(serverAck("srv-1"))
+        link.onReply!!.invoke(approvalResult("srv-1", allow = false))
         assertFalse(ask.await())
         assertFalse(gateway.hasPendingApproval())
     }
 
     @Test
-    fun `the acceptance ack remaps the server task id and the result matches it`() = runTest {
+    fun `a mismatched task id with no ack never completes the ask`() = runTest {
         val link = FakeLink()
-        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" }, clock = { 1_000 }, newId = { "task-1" })
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
         gateway.attach()
 
-        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
         runCurrent()
 
-        val sent = link.sent.single()
-        assertEquals("task-1", sent.task)
+        // No acceptance ack, so the result's id is never learned and must not be adopted.
+        link.onReply!!.invoke(approvalResult("srv-9", allow = true))
+        assertFalse(ask.await())
+    }
 
-        // The server reassigns the task id and reports it in the acceptance
-        // ack's body; the phone's relayed result then carries the server id.
-        link.onReply!!.invoke(serverAck("srv-1"))
-        link.onReply!!.invoke(approvalResult("srv-1", allow = true))
-        assertTrue(ask.await())
-        assertFalse(gateway.hasPendingApproval())
+    @Test
+    fun `a missing task id with no ack never completes the ask`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+
+        link.onReply!!.invoke(
+            BackendEnvelope(
+                id = "r-null",
+                type = "task.result",
+                ts = 1,
+                from = "phone-1",
+                to = "pc-1",
+                task = null,
+                body = buildJsonObject { put("approval", buildJsonObject { put("allow", true) }) },
+            ),
+        )
+        assertFalse(ask.await())
     }
 
     @Test
@@ -386,6 +406,29 @@ class BackendGatewayTest {
     }
 
     @Test
+    fun `a late reply from a timed-out ask does not complete the next ask`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        // Ask A times out and clears the slot.
+        val askA = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+        link.onReply!!.invoke(serverAck("srv-A"))
+        assertFalse(askA.await())
+
+        // Ask B starts fresh, with no ack yet.
+        val askB = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+
+        // A's late result (srv-A) arrives during B: it must not complete B.
+        link.onReply!!.invoke(approvalResult("srv-A", allow = true))
+        runCurrent()
+        assertFalse(askB.isCompleted, "a late result from a previous ask must not complete the next one")
+        assertFalse(askB.await())
+    }
+
+    @Test
     fun `a timeout returns false and clears the pending entry`() = runTest {
         val link = FakeLink()
         val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
@@ -403,15 +446,15 @@ class BackendGatewayTest {
 
         val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
         runCurrent()
-        val task = link.sent.single().task!!
 
-        link.onReply!!.invoke(progressReply(task))
-        link.onReply!!.invoke(ackReply(task))
+        link.onReply!!.invoke(progressReply("srv-1"))
+        link.onReply!!.invoke(ackReply("srv-1"))
         runCurrent()
         assertFalse(ask.isCompleted, "progress/ack must not complete the ask")
 
-        // A real answer still completes it.
-        link.onReply!!.invoke(approvalResult(task, allow = true))
+        // The server's acceptance ack remaps the id; a real answer then completes it.
+        link.onReply!!.invoke(serverAck("srv-1"))
+        link.onReply!!.invoke(approvalResult("srv-1", allow = true))
         assertTrue(ask.await())
     }
 
@@ -421,32 +464,34 @@ class BackendGatewayTest {
         val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
         gateway.attach()
 
-        // approval missing
-        val missing = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        // approval missing: the ask must stay incomplete, then a valid deny still answers.
+        val missing = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
         runCurrent()
-        link.onReply!!.invoke(result(link.sent.last().task!!, buildJsonObject { put("summary", "done") }))
+        link.onReply!!.invoke(serverAck("srv-1"))
+        link.onReply!!.invoke(result("srv-1", buildJsonObject { put("summary", "done") }))
+        runCurrent()
+        assertFalse(missing.isCompleted, "a result without approval must not complete the ask")
+        link.onReply!!.invoke(approvalResult("srv-1", allow = false))
         assertFalse(missing.await())
 
         // allow not a boolean (a string)
-        val stringy = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        val stringy = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
         runCurrent()
-        link.onReply!!.invoke(
-            result(
-                link.sent.last().task!!,
-                buildJsonObject { put("approval", buildJsonObject { put("allow", "true") }) },
-            ),
-        )
+        link.onReply!!.invoke(serverAck("srv-2"))
+        link.onReply!!.invoke(result("srv-2", buildJsonObject { put("approval", buildJsonObject { put("allow", "true") }) }))
+        runCurrent()
+        assertFalse(stringy.isCompleted, "a non-boolean allow must not complete the ask")
+        link.onReply!!.invoke(approvalResult("srv-2", allow = false))
         assertFalse(stringy.await())
 
         // allow not a boolean (a number)
-        val numeric = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        val numeric = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
         runCurrent()
-        link.onReply!!.invoke(
-            result(
-                link.sent.last().task!!,
-                buildJsonObject { put("approval", buildJsonObject { put("allow", 1) }) },
-            ),
-        )
+        link.onReply!!.invoke(serverAck("srv-3"))
+        link.onReply!!.invoke(result("srv-3", buildJsonObject { put("approval", buildJsonObject { put("allow", 1) }) }))
+        runCurrent()
+        assertFalse(numeric.isCompleted, "a numeric allow must not complete the ask")
+        link.onReply!!.invoke(approvalResult("srv-3", allow = false))
         assertFalse(numeric.await())
     }
 

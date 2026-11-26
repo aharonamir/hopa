@@ -144,12 +144,13 @@ class BackendGateway(
 
     private fun onResult(frame: BackendEnvelope) {
         val request = waiting ?: return
-        // A decision is only accepted from the phone we asked, never another peer.
+        // A decision is only accepted from the phone we asked, and only when the
+        // acceptance ack has already taught us the server-assigned id and the
+        // result names exactly that id. A result before the ack, a mismatched id
+        // or a missing id is a deny-by-timeout, never an allow.
+        val serverTask = request.serverTask ?: return
         if (frame.from != request.phone) return
-        if (request.serverTask != null && frame.task != request.serverTask) return
-        if (request.serverTask == null && frame.task != null) {
-            request.serverTask = frame.task
-        }
+        if (frame.task != serverTask) return
         val allow = approvalAllow(frame.body) ?: return
         request.allow.complete(allow)
     }
