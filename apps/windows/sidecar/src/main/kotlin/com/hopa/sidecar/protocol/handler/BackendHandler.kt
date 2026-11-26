@@ -87,10 +87,12 @@ internal class BackendHandler(
                     io.log("backend pairing failed (${failed.javaClass.simpleName})")
                     io.send(Protocol.backendPairResult(ok = false, error = failed.javaClass.simpleName))
                 } finally {
-                    // Clear this admission's job before releasing the gate, so a
-                    // finishing admission never clears a newer one.
-                    job.compareAndSet(coroutineContext[Job], null)
-                    pairingGate.finish()
+                    // Only release the gate if this admission still owns it: a
+                    // cancelled admission that was superseded must not free a
+                    // newer one's gate.
+                    if (job.compareAndSet(coroutineContext[Job], null)) {
+                        pairingGate.finish()
+                    }
                 }
             },
         )

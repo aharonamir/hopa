@@ -14,9 +14,12 @@ import java.io.PrintStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Base64
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -152,6 +155,30 @@ class BackendHandlerTest {
     }
 
     @Test
+    fun `a cancelled admission that was superseded never frees the newer pair's gate`() = runBlocking {
+        val release = CompletableDeferred<Unit>() // never completed; both admissions stay live
+        Harness(vouched = false, sleep = { release.await() }).use { harness ->
+            harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
+            val job1 = harness.scopeJob.children.single()
+
+            harness.handler.handle("backend.pair.cancel", cancelMessage("p-1"))
+            harness.handler.handle("backend.pair", pairMessage("p-2", harness.backend.url()))
+            val accepted = harness.messages.first { it.type() == "backend.pair" && it.text("id") == "p-2" }
+            assertEquals("true", accepted.text("accepted"))
+
+            // Let pair-1's cancelled coroutine unwind through its finally. Its
+            // identity CAS must fail (job now points at pair-2), so it must NOT
+            // release pair-2's gate.
+            job1.join()
+
+            harness.handler.handle("backend.pair", pairMessage("p-3", harness.backend.url()))
+            val refused = harness.messages.first { it.type() == "backend.pair" && it.text("id") == "p-3" }
+            assertEquals("false", refused.text("accepted"))
+            assertEquals("already pairing", refused.text("error"))
+        }
+    }
+
+    @Test
     fun `the window path emits the link on the qr event and never on stderr`() = runBlocking {
         Harness(vouched = true, sleep = { }, useDefaultAdmission = true).use { harness ->
             harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
@@ -204,6 +231,9 @@ class BackendHandlerTest {
         val startedSessions = mutableListOf<BackendSession>()
         private val gateways = GatewayStarter { session, _ -> startedSessions += session }
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        /** The scope's job, so a test can join a cancelled admission's unwind. */
+        val scopeJob: Job get() = scope.coroutineContext[Job]!!
 
         private val outBuffer = ByteArrayOutputStream()
         private val errBuffer = ByteArrayOutputStream()
@@ -269,6 +299,9 @@ class BackendHandlerTest {
         var vouched = false
 
         fun start() {
+            // MockWebServer logs each request at INFO; keep it off the captured
+            // stderr so the "no link on stderr" assertion stays deterministic.
+            Logger.getLogger("okhttp3.mockwebserver.MockWebServer").level = Level.WARNING
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                     "/v1/pair/pending" -> {
