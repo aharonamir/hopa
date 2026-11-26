@@ -64,6 +64,36 @@ class BackendDeliveriesTest {
     }
 
     @Test
+    fun `an admin action is handed to onTask and never to the reply or diagnostic seams`() = runBlocking {
+        val received = CompletableDeferred<BackendEnvelope>()
+        val replies = AtomicInteger()
+        val diagnostics = AtomicInteger()
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : FakeGateway() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(helloAck(id = "a1", queued = 1))
+                    webSocket.send(adminAction())
+                }
+            }),
+        )
+        val client = clientFor(server)
+        client.onTask = { frame -> received.complete(frame) }
+        client.onReply = { replies.incrementAndGet() }
+        client.onDiagnostic = { diagnostics.incrementAndGet() }
+        client.start(this)
+        val frame = withTimeout(5_000) { received.await() }
+        assertEquals("admin.action", frame.type)
+        assertEquals("task-1", frame.task)
+        assertEquals("open settings", frame.body["goal"]!!.jsonPrimitive.content)
+        delay(200) // a localhost frame is read in microseconds; this is ample
+        assertEquals(0, replies.get(), "an admin action reached the reply seam")
+        assertEquals(0, diagnostics.get(), "an admin action reached the diagnostic seam")
+        client.stop()
+        server.shutdown()
+    }
+
+    @Test
     fun `a caller holding only a BackendLink can ack a delivery`() = runBlocking {
         val acked = CompletableDeferred<JsonObject>()
         val server = MockWebServer()
@@ -461,6 +491,10 @@ class BackendDeliveriesTest {
         """.trimIndent()
 
     private fun delivery(): String = """{"v":1,"id":"m1","type":"task.create","ts":2,"from":"dev-9","to":"dev-1",
+        "task":"task-1","trace":"$TRACE","body":{"goal":"open settings"}}
+    """.trimIndent()
+
+    private fun adminAction(): String = """{"v":1,"id":"m1","type":"admin.action","ts":2,"from":"server","to":"dev-1",
         "task":"task-1","trace":"$TRACE","body":{"goal":"open settings"}}
     """.trimIndent()
 

@@ -114,6 +114,29 @@ class RemoteTaskRunnerTest {
     }
 
     @Test
+    fun `an admin action answers status-only with no progress and the answer stays local`() = runBlocking {
+        val fixture = Fixture(locked = false, foreground = false)
+
+        fixture.runner.handle(adminActionDelivery("t-admin"))
+
+        assertEquals(
+            listOf("task.ack", "task.result"),
+            fixture.link.frames.map { it.type },
+        )
+        val reply = fixture.link.frames[1]
+        assertEquals("task.result", reply.type)
+        assertEquals("true", reply.body["plaintext"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(null, reply.body["summary"]?.jsonPrimitive?.contentOrNull)
+        // The turn still ran under the approval policy; its answer stays local
+        // (the Fixture's run result is the history/notification payload), not in the reply.
+        assertEquals(1, fixture.runs)
+        assertEquals(1, fixture.approvals)
+        assertTrue(fixture.busySeen)
+        assertEquals(1, fixture.started)
+        assertEquals(1, fixture.finished)
+    }
+
+    @Test
     fun `a visible HOPA posts no approval notice`() = runBlocking {
         val fixture = Fixture(locked = false, foreground = true)
 
@@ -314,6 +337,17 @@ class RemoteTaskRunnerTest {
 private fun delivery(id: String): BackendEnvelope = BackendEnvelope(
     id = "e-$id",
     type = "task.create",
+    ts = 0,
+    trace = "trace-$id",
+    from = "server",
+    to = "d1",
+    task = id,
+    body = buildJsonObject { put("goal", "open settings") },
+)
+
+private fun adminActionDelivery(id: String): BackendEnvelope = BackendEnvelope(
+    id = "e-$id",
+    type = "admin.action",
     ts = 0,
     trace = "trace-$id",
     from = "server",

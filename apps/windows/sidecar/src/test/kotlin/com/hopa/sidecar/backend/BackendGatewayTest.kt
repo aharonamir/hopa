@@ -195,6 +195,85 @@ class BackendGatewayTest {
     }
 
     @Test
+    fun `a plaintext admin action runs and answers status-only`() = runBlocking {
+        val link = FakeLink()
+        var ran = ""
+        val gateway = BackendGateway(
+            link = link,
+            contentKey = contentKey,
+            run = { ran = it; "opened settings" },
+            clock = { 1_000 },
+            newId = { "reply-1" },
+        )
+        gateway.attach()
+
+        link.onTask!!.invoke(adminAction("open settings", task = "task-1"))
+
+        assertEquals(1, link.acked.size)
+        assertEquals("task-1", link.acked.single().task)
+        val reply = link.sent.single()
+        assertEquals("task.result", reply.type)
+        assertEquals("reply-1", reply.id)
+        assertEquals(1_000, reply.ts)
+        assertEquals("task-1", reply.task)
+        assertEquals("server", reply.to)
+        assertEquals(TRACE, reply.trace)
+        assertEquals("true", reply.body["plaintext"]!!.jsonPrimitive.content)
+        assertTrue(reply.body["summary"] == null, "the answer text must not be relayed")
+        assertTrue(reply.body["text"] == null)
+        assertTrue(reply.body["sealed"] == null)
+        assertEquals("open settings", ran)
+    }
+
+    @Test
+    fun `a throwing admin action run is a task error without the answer`() = runBlocking {
+        val link = FakeLink()
+        val gateway = BackendGateway(
+            link = link,
+            contentKey = contentKey,
+            run = { throw IllegalStateException("model failed with secret-token") },
+            clock = { 1_000 },
+            newId = { "reply" },
+        )
+        gateway.attach()
+
+        link.onTask!!.invoke(adminAction("open settings"))
+
+        val error = link.sent.single()
+        assertEquals("task.error", error.type)
+        assertEquals("E_AGENT", error.body["code"]!!.jsonPrimitive.content)
+        assertTrue(!error.body.toString().contains("secret-token"))
+    }
+
+    @Test
+    fun `an admin action with a blank goal is a schema error and never runs`() = runBlocking {
+        val link = FakeLink()
+        var runs = 0
+        val gateway = BackendGateway(link, contentKey, run = { runs++; "never" }, clock = { 1_000 }, newId = { "reply" })
+        gateway.attach()
+
+        link.onTask!!.invoke(adminAction("   ", task = "task-1"))
+
+        val error = link.sent.single()
+        assertEquals("task.error", error.type)
+        assertEquals("E_SCHEMA", error.body["code"]!!.jsonPrimitive.content)
+        assertEquals(0, runs)
+    }
+
+    @Test
+    fun `an admin action with no goal is a schema error and never runs`() = runBlocking {
+        val link = FakeLink()
+        var runs = 0
+        val gateway = BackendGateway(link, contentKey, run = { runs++; "never" }, clock = { 1_000 }, newId = { "reply" })
+        gateway.attach()
+
+        link.onTask!!.invoke(adminAction(null, task = "task-1"))
+
+        assertEquals("E_SCHEMA", link.sent.single().body["code"]!!.jsonPrimitive.content)
+        assertEquals(0, runs)
+    }
+
+    @Test
     fun `non-task frames are ignored without a send`() = runBlocking {
         val link = FakeLink()
         val gateway = BackendGateway(link, contentKey, run = { "never" }, clock = { 1_000 }, newId = { "reply" })
@@ -603,6 +682,17 @@ class BackendGatewayTest {
             task = task,
             body = body,
         )
+
+    private fun adminAction(goal: String?, task: String = "task-1"): BackendEnvelope = BackendEnvelope(
+        id = "m-$task",
+        type = "admin.action",
+        ts = 1,
+        trace = TRACE,
+        from = "server",
+        to = "pc-1",
+        task = task,
+        body = if (goal == null) JsonObject(emptyMap()) else buildJsonObject { put("goal", goal) },
+    )
 
     private fun seal(plaintext: String): ByteArray =
         PayloadCipher.seal(contentKey, plaintext.toByteArray(Charsets.UTF_8))

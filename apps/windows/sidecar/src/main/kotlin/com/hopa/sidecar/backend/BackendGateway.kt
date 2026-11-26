@@ -171,6 +171,7 @@ class BackendGateway(
      * the frame is not ours. Visible for tests; [attach] wires it to the link.
      */
     suspend fun handle(frame: BackendEnvelope): BackendEnvelope? = when {
+        frame.type == "admin.action" -> handleAction(frame)
         frame.type == "task.create" -> handleCreate(frame)
         frame.type in DIAG_TYPES -> handleDiag(frame)
         else -> null
@@ -185,6 +186,33 @@ class BackendGateway(
         attach()
         link.start(scope)
         awaitCancellation()
+    }
+
+    /**
+     * A server-authored `admin.action` arrives in plaintext: the server wrote
+     * the goal, so there is nothing to unseal. The turn runs and its answer is
+     * recorded by the engine (records/conversation); the reply is status-only so
+     * the answer text never enters a server task event. Failure is a `task.error`
+     * with only the class name logged, exactly as the sealed path does.
+     */
+    private suspend fun handleAction(frame: BackendEnvelope): BackendEnvelope {
+        val goal = (frame.body["goal"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.contentOrNull
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: return error(frame, "E_SCHEMA", "admin.action needs a goal")
+
+        try {
+            run(goal)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Exception) {
+            warn("admin.action task=${frame.task} run failed (${failed.javaClass.simpleName})")
+            return error(frame, "E_AGENT", "the sidecar could not run the task")
+        }
+
+        return result(frame, buildJsonObject { put("plaintext", true) })
     }
 
     private suspend fun handleCreate(frame: BackendEnvelope): BackendEnvelope {

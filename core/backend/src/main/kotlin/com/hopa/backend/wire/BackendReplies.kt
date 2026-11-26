@@ -29,6 +29,18 @@ object BackendReplies {
     )
 
     /**
+     * A status-only answer for a server-authored `admin.action`: the reply body
+     * carries `{"plaintext": true}` and no answer text, so `relay()` persists a
+     * status and the device's output stays in its local records only.
+     */
+    fun statusOnly(task: BackendEnvelope, deviceId: String): BackendEnvelope = reply(
+        delivery = task,
+        deviceId = deviceId,
+        type = "task.result",
+        body = buildJsonObject { put("plaintext", true) },
+    )
+
+    /**
      * The answer to `task.needs_approval`. The decision travels in the body;
      * the server attributes the sender from the authenticated socket, never
      * from a device name supplied here.
