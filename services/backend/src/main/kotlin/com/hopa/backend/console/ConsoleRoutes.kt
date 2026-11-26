@@ -3,6 +3,7 @@ package com.hopa.backend.console
 import com.hopa.backend.ServerConfig
 import com.hopa.backend.accounts.Phones
 import com.hopa.backend.admin.AccountRemoval
+import com.hopa.backend.admin.AdminActionSender
 import com.hopa.backend.admin.AdminIdentity
 import com.hopa.backend.admin.AdminSessionOutcome
 import com.hopa.backend.admin.DiagSender
@@ -27,6 +28,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import java.time.Instant
 import java.util.UUID
 import kotlinx.serialization.json.JsonObject
 
@@ -37,8 +39,13 @@ import kotlinx.serialization.json.JsonObject
  * or a rendered page. Every unauthenticated `/console*` request except the
  * sign-in form redirects to `/console/sign-in`.
  */
+
+/** The states after which an action status page stops auto-refreshing. */
+private val TERMINAL_ACTION_STATES = setOf("done", "failed", "cancelled")
+
 fun Application.consoleRoutes(config: ServerConfig) {
     val diag = DiagSender.from(config)
+    val actions = AdminActionSender.from(config)
 
     routing {
         get("/console/sign-in") {
@@ -265,6 +272,97 @@ fun Application.consoleRoutes(config: ServerConfig) {
                     ConsoleViews.error(result.status.value, result.message),
                 )
             }
+        }
+
+        post("/console/action") {
+            val admin = call.consoleAdminOrRedirect(config) ?: return@post
+            // The same login-CSRF guard as the sign-in and removal forms: a
+            // cross-site post must never author an action on someone's device.
+            if (call.crossSite()) {
+                call.respond(HttpStatusCode.Forbidden)
+                return@post
+            }
+            val params = try {
+                call.receiveBoundedParameters()
+            } catch (_: BodyTooLarge) {
+                call.respondError(
+                    HttpStatusCode.PayloadTooLarge,
+                    "E_SCHEMA",
+                    "request body is larger than 64 KiB",
+                )
+                return@post
+            }
+            val household = params["household"]
+                ?.takeIf { UUID_PATTERN.matches(it) }
+                ?.let { UUID.fromString(it).toString() }
+            val device = params["device"]
+                ?.takeIf { UUID_PATTERN.matches(it) }
+                ?.let { UUID.fromString(it).toString() }
+            if (household == null || device == null) {
+                call.respondHtml(
+                    HttpStatusCode.BadRequest,
+                    ConsoleViews.error(400, "household and device must be uuids"),
+                )
+                return@post
+            }
+            val goal = params["goal"].orEmpty()
+            // The nonce is the form's fresh UUID, used as the task's messageId.
+            // A missing or malformed nonce is minted here rather than refused;
+            // the form always sends one, so a replay still dedupes.
+            val nonce = params["nonce"]
+                ?.takeIf { UUID_PATTERN.matches(it) }
+                ?.let { UUID.fromString(it).toString() }
+                ?: UUID.randomUUID().toString()
+            when (val result = actions.send(admin.adminId, device, household, goal, nonce)) {
+                is AdminActionSender.Result.Accepted -> call.respondHtml(
+                    HttpStatusCode.Accepted,
+                    ConsoleViews.actionAccepted(
+                        taskId = result.taskId,
+                        state = result.state,
+                        trace = result.trace,
+                        target = device,
+                        household = household,
+                    ),
+                )
+
+                is AdminActionSender.Result.Refused -> call.respondHtml(
+                    result.status,
+                    ConsoleViews.error(result.status.value, result.message),
+                )
+            }
+        }
+
+        get("/console/action/{taskId}") {
+            val admin = call.consoleAdminOrRedirect(config) ?: return@get
+            val taskId = call.parameters["taskId"].orEmpty()
+                .takeIf { UUID_PATTERN.matches(it) }
+                ?.let { UUID.fromString(it).toString() }
+            if (taskId == null) {
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "task id must be a uuid"))
+                return@get
+            }
+            val household = call.householdOrNull()
+            if (household == null) {
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid"))
+                return@get
+            }
+            val task = config.tasks.find(taskId, household)
+            if (task == null) {
+                call.respondHtml(HttpStatusCode.NotFound, ConsoleViews.error(404, "no such action in this household"))
+                return@get
+            }
+            call.respondHtml(
+                HttpStatusCode.OK,
+                ConsoleViews.actionStatus(
+                    taskId = task.id,
+                    state = task.state,
+                    trace = task.trace,
+                    target = task.to,
+                    household = household,
+                    createdAt = Instant.ofEpochMilli(task.ts).toString(),
+                    terminal = task.state in TERMINAL_ACTION_STATES,
+                ),
+            )
         }
 
         post("/console/account/remove") {

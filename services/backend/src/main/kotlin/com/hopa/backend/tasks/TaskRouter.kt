@@ -14,9 +14,11 @@ import com.hopa.backend.trace.TraceRecorder
 import java.util.UUID
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 
 /** Every paired device, online or not. Production resolves from Postgres. */
 interface DeviceDirectory {
@@ -70,7 +72,10 @@ class TaskRouter(
         val DIAG_TYPES = setOf("diag.ping", "diag.state", "diag.reset")
 
         /** Half the frame cap, leaving room for the envelope fields around it. */
-        const val MAX_DIAG_BODY_BYTES = 32 * 1024
+        const val MAX_SERVER_BODY_BYTES = 32 * 1024
+
+        /** The longest goal the console will author; anything over is refused. */
+        const val MAX_GOAL_CHARS = 2_000
 
         /** A result, error or cancel ends the task; nothing may move it again. */
         val TERMINAL_STATES = setOf("done", "failed", "cancelled")
@@ -111,7 +116,8 @@ class TaskRouter(
      * A task the server authors itself: an admin diagnostic. The target's
      * household and member come from the looked-up device, [type] is confined
      * to the plaintext diagnostic types, and the row, event, delivery or wake
-     * follow exactly the [create] path. Only identifiers reach the audit log.
+     * follow the shared [createServerAuthored] path. Only identifiers reach
+     * the audit log.
      */
     fun createServerTask(
         adminId: String,
@@ -122,11 +128,69 @@ class TaskRouter(
         if (type !in DIAG_TYPES) {
             return RouteResult.Refused(GatewayError("E_SCHEMA", "not a diagnostic type"), null)
         }
+        return createServerAuthored(
+            adminId = adminId,
+            target = target,
+            type = type,
+            body = body,
+            messageId = UUID.randomUUID().toString(),
+            auditName = "diag.send",
+            wakeFailedName = "diag.wake.failed",
+        )
+    }
+
+    /**
+     * A server-authored action the console asks a device to run. The goal is
+     * trimmed and capped, the body is the plaintext `{"goal": …}`, and the
+     * [messageId] is the form's hidden nonce: a replay returns the row that
+     * nonce already produced instead of running the goal a second time.
+     */
+    fun createServerAction(
+        adminId: String,
+        target: DeviceIdentity,
+        goal: String,
+        messageId: String,
+    ): RouteResult {
+        val trimmed = goal.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_GOAL_CHARS) {
+            return RouteResult.Refused(
+                GatewayError("E_SCHEMA", "goal must be 1..$MAX_GOAL_CHARS characters"),
+                null,
+            )
+        }
+        store.recall(target.householdId, messageId)?.let { existing ->
+            return RouteResult.Accepted(existing, duplicate = true)
+        }
+        return createServerAuthored(
+            adminId = adminId,
+            target = target,
+            type = "admin.action",
+            body = buildJsonObject { put("goal", trimmed) },
+            messageId = messageId,
+            auditName = "admin.action.send",
+            wakeFailedName = "admin.action.wake.failed",
+        )
+    }
+
+    /**
+     * The one path a server-authored task takes: cap the body, write the row,
+     * its create event and the audit, then deliver or wake exactly as a device
+     * [create] would. Only identifiers reach the audit log — never the body.
+     */
+    private fun createServerAuthored(
+        adminId: String,
+        target: DeviceIdentity,
+        type: String,
+        body: JsonObject,
+        messageId: String,
+        auditName: String,
+        wakeFailedName: String,
+    ): RouteResult {
         // The body becomes the delivered frame's body; cap it well under the
         // frame limit so the envelope's own fields can never push it over.
-        if (body.toString().toByteArray(Charsets.UTF_8).size > MAX_DIAG_BODY_BYTES) {
+        if (body.toString().toByteArray(Charsets.UTF_8).size > MAX_SERVER_BODY_BYTES) {
             return RouteResult.Refused(
-                GatewayError("E_SCHEMA", "diagnostic body is larger than $MAX_DIAG_BODY_BYTES bytes"),
+                GatewayError("E_SCHEMA", "body is larger than $MAX_SERVER_BODY_BYTES bytes"),
                 null,
             )
         }
@@ -138,7 +202,7 @@ class TaskRouter(
             memberId = target.memberId,
             from = SERVER,
             to = target.deviceId,
-            messageId = UUID.randomUUID().toString(),
+            messageId = messageId,
             trace = trace,
             ts = now(),
             body = body,
@@ -148,7 +212,7 @@ class TaskRouter(
         )
         if (!store.remember(task.householdId, task.messageId, task)) {
             return RouteResult.Refused(
-                GatewayError("E_QUEUE", "diagnostic task could not be queued"),
+                GatewayError("E_QUEUE", "server task could not be queued"),
                 trace,
             )
         }
@@ -158,7 +222,7 @@ class TaskRouter(
         // delivery or wake: a push failure after this point must not leave a
         // task whose only admin linkage never reached the log.
         log.event(
-            "diag.send",
+            auditName,
             mapOf(
                 "admin_id" to adminId,
                 "household_id" to task.householdId,
@@ -179,7 +243,7 @@ class TaskRouter(
                 // The row and audit are already durable. A dead push service
                 // must not fail the admin's 202: the hello catch-up delivers it.
                 log.event(
-                    "diag.wake.failed",
+                    wakeFailedName,
                     mapOf(
                         "admin_id" to adminId,
                         "household_id" to task.householdId,

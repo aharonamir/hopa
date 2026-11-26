@@ -1,19 +1,25 @@
 ﻿package com.hopa.backend.tasks
 
 import com.hopa.backend.auth.DeviceIdentity
+import com.hopa.backend.admin.AdminActionSender
 import com.hopa.backend.gateway.DeviceRegistry
 import com.hopa.backend.harness.FakeDevice
 import com.hopa.backend.harness.MapAuth
 import com.hopa.backend.harness.MapDirectory
 import com.hopa.backend.harness.bodyString
+import com.hopa.backend.log.EventLog
 import com.hopa.backend.module
 import com.hopa.backend.protocol.Envelope
+import com.hopa.backend.push.PushPort
+import com.hopa.backend.trace.TraceRecorder
 import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
 import java.util.UUID
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -360,5 +366,102 @@ class TaskRoutingTest {
         val result = pc.expect("task.result")
         assertEquals(taskId, result.task)
         assertEquals("approved", result.bodyString("summary"))
+    }
+
+    // -- server-authored actions -------------------------------------------
+
+    @Test
+    fun `an admin action is accepted and audited with ids only`() = runBlocking {
+        val target = identities.first { it.deviceId == "dev-pc" }
+        val events = mutableListOf<Pair<String, Map<String, String>>>()
+        val router = TaskRouter(
+            store = InMemoryTaskStore(),
+            registry = DeviceRegistry(),
+            devices = MapDirectory(identities.associateBy { it.deviceId }),
+            log = EventLog { name, fields -> events += name to fields },
+        )
+
+        val goal = "open Settings and tell me the build number"
+        val result = router.createServerAction("admin-1", target, goal, UUID.randomUUID().toString())
+        assertTrue(result is RouteResult.Accepted)
+        val accepted = result as RouteResult.Accepted
+        assertFalse(accepted.duplicate)
+        assertEquals("admin.action", accepted.task.type)
+        assertEquals(goal, accepted.task.body["goal"]!!.jsonPrimitive.content)
+        assertEquals("queued", accepted.task.state)
+
+        val audits = events.filter { it.first == "admin.action.send" }
+        assertEquals(1, audits.size)
+        val fields = audits.single().second
+        assertEquals(setOf("admin_id", "household_id", "device_id", "task_id", "trace"), fields.keys)
+        assertEquals("admin-1", fields["admin_id"])
+        assertEquals(target.householdId, fields["household_id"])
+        assertEquals(target.deviceId, fields["device_id"])
+        assertEquals(accepted.task.id, fields["task_id"])
+        assertFalse(fields.values.any { it.contains(goal) }, "the audit must never carry the goal")
+    }
+
+    @Test
+    fun `a blank or oversized goal is refused`() = runBlocking {
+        val target = identities.first { it.deviceId == "dev-pc" }
+        val router = TaskRouter(
+            store = InMemoryTaskStore(),
+            registry = DeviceRegistry(),
+            devices = MapDirectory(identities.associateBy { it.deviceId }),
+        )
+
+        val blank = router.createServerAction("admin-1", target, "   ", UUID.randomUUID().toString())
+        assertTrue(blank is RouteResult.Refused)
+        assertEquals("E_SCHEMA", (blank as RouteResult.Refused).error.code)
+
+        val oversized = router.createServerAction("admin-1", target, "a".repeat(2_001), UUID.randomUUID().toString())
+        assertTrue(oversized is RouteResult.Refused)
+        assertEquals("E_SCHEMA", (oversized as RouteResult.Refused).error.code)
+
+        val boundary = router.createServerAction("admin-1", target, "a".repeat(2_000), UUID.randomUUID().toString())
+        assertTrue(boundary is RouteResult.Accepted)
+    }
+
+    @Test
+    fun `a repeated action nonce returns the same task and writes no second row`() = runBlocking {
+        val target = identities.first { it.deviceId == "dev-pc" }
+        val store = InMemoryTaskStore()
+        val router = TaskRouter(
+            store = store,
+            registry = DeviceRegistry(),
+            devices = MapDirectory(identities.associateBy { it.deviceId }),
+        )
+
+        val nonce = UUID.randomUUID().toString()
+        val first = router.createServerAction("admin-1", target, "goal one", nonce) as RouteResult.Accepted
+        assertFalse(first.duplicate)
+        val second = router.createServerAction("admin-1", target, "goal two", nonce) as RouteResult.Accepted
+        assertTrue(second.duplicate)
+        assertEquals(first.task.id, second.task.id)
+        assertEquals(
+            1,
+            store.pendingFor(target.deviceId, target.householdId, System.currentTimeMillis()).size,
+        )
+    }
+
+    @Test
+    fun `the action sender enforces tenancy and writes no row`() {
+        val events = mutableListOf<Pair<String, Map<String, String>>>()
+        val sender = AdminActionSender(
+            devices = MapDirectory(identities.associateBy { it.deviceId }),
+            tasks = InMemoryTaskStore(),
+            registry = DeviceRegistry(),
+            log = EventLog { name, fields -> events += name to fields },
+            push = PushPort.None,
+            traces = TraceRecorder.None,
+        )
+
+        // dev-phone lives in hh-1; asking on behalf of hh-2 must refuse.
+        val result = sender.send("admin-1", "dev-phone", "hh-2", "goal", UUID.randomUUID().toString())
+        assertTrue(result is AdminActionSender.Result.Refused)
+        val refused = result as AdminActionSender.Result.Refused
+        assertEquals(HttpStatusCode.Forbidden, refused.status)
+        assertEquals("E_TENANT", refused.code)
+        assertTrue(events.none { it.first == "admin.action.send" }, "no row may be written")
     }
 }

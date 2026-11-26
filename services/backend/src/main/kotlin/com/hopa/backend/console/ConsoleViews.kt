@@ -12,12 +12,14 @@ import kotlinx.html.head
 import kotlinx.html.input
 import kotlinx.html.label
 import kotlinx.html.li
+import kotlinx.html.meta
 import kotlinx.html.option
 import kotlinx.html.p
 import kotlinx.html.select
 import kotlinx.html.table
 import kotlinx.html.tbody
 import kotlinx.html.td
+import kotlinx.html.textArea
 import kotlinx.html.th
 import kotlinx.html.thead
 import kotlinx.html.title
@@ -25,6 +27,7 @@ import kotlinx.html.tr
 import kotlinx.html.ul
 import kotlinx.html.FormMethod
 import kotlinx.html.InputType
+import java.util.UUID
 
 /** One device as the console renders it; presence comes from the registry. */
 data class ConsoleDevice(
@@ -151,6 +154,7 @@ object ConsoleViews {
                 input(type = InputType.submit) { value = "Send" }
             }
         }
+        renderSendActionPanel(household, listOf(row), fixedDeviceId = row.id)
     }
 
     fun diagAccepted(taskId: String, trace: String, state: String, deviceId: String): HTML.() -> Unit =
@@ -162,13 +166,62 @@ object ConsoleViews {
             p { +"Device: $deviceId" }
         }
 
+    /** The confirmation page after an action is queued for a device. */
+    fun actionAccepted(
+        taskId: String,
+        state: String,
+        trace: String,
+        target: String,
+        household: String,
+    ): HTML.() -> Unit = page("Hopa console — action") {
+        h1 { +"Action accepted" }
+        p { +"Task id: $taskId" }
+        p { +"State: $state" }
+        p { +"Trace: $trace" }
+        p { +"Device: $target" }
+        p { a(href = "/console/lookup?query=$household") { +"Back to the household" } }
+        p { a(href = "/console/action/$taskId?household=$household") { +"View status" } }
+    }
+
+    /** The status page: state and trace only, never the task body or its output. */
+    fun actionStatus(
+        taskId: String,
+        state: String,
+        trace: String,
+        target: String,
+        household: String,
+        createdAt: String,
+        terminal: Boolean,
+    ): HTML.() -> Unit =
+        page("Hopa console — action", refreshSeconds = if (terminal) null else 3) {
+            h1 { +"Action status" }
+            p { +"Task id: $taskId" }
+            p { +"State: $state" }
+            p { +"Trace: $trace" }
+            p { +"Device: $target" }
+            p { +"Created: $createdAt" }
+            p { a(href = "/console/lookup?query=$household") { +"Back to the household" } }
+        }
+
     fun error(status: Int, message: String): HTML.() -> Unit = page("Hopa console") {
         h1 { +"Console error ($status)" }
         p { +message }
     }
 
-    private fun page(titleText: String, bodyBlock: BODY.() -> Unit): HTML.() -> Unit = {
-        head { title { +titleText } }
+    private fun page(
+        titleText: String,
+        refreshSeconds: Int? = null,
+        bodyBlock: BODY.() -> Unit,
+    ): HTML.() -> Unit = {
+        head {
+            title { +titleText }
+            if (refreshSeconds != null) {
+                meta {
+                    httpEquiv = "refresh"
+                    content = refreshSeconds.toString()
+                }
+            }
+        }
         body { bodyBlock() }
     }
 
@@ -184,6 +237,48 @@ object ConsoleViews {
             }
             p {
                 input(type = InputType.submit) { value = "Look up" }
+            }
+        }
+    }
+
+    private fun BODY.renderSendActionPanel(
+        household: String,
+        devices: List<ConsoleDevice>,
+        fixedDeviceId: String? = null,
+    ) {
+        h2 { +"Send an action" }
+        form(action = "/console/action", method = FormMethod.post) {
+            input(type = InputType.hidden, name = "household") { value = household }
+            // A fresh nonce per render: it becomes the task's messageId, so a
+            // double-submit or replay returns the same row instead of running
+            // the goal twice.
+            input(type = InputType.hidden, name = "nonce") { value = UUID.randomUUID().toString() }
+            if (fixedDeviceId != null) {
+                input(type = InputType.hidden, name = "device") { value = fixedDeviceId }
+            } else {
+                p {
+                    label { +"Device" }
+                    select {
+                        name = "device"
+                        devices.forEach { device ->
+                            option {
+                                value = device.id
+                                +"${device.name} (${if (device.online) "online" else "offline"})"
+                            }
+                        }
+                    }
+                }
+            }
+            p {
+                label { +"Action" }
+                textArea {
+                    name = "goal"
+                    rows = "4"
+                    cols = "40"
+                }
+            }
+            p {
+                input(type = InputType.submit) { value = "Send" }
             }
         }
     }
@@ -220,6 +315,7 @@ object ConsoleViews {
                     }
                 }
             }
+            renderSendActionPanel(row.householdId, row.devices)
         }
         val masked = row.maskedPhone
         if (masked != null && row.accountStatus != "none") {

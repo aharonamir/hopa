@@ -275,6 +275,26 @@ class ConsoleTest {
         header("Cookie", "hopa_admin=$token")
     }
 
+    private suspend fun HttpClient.actionForm(
+        token: String,
+        household: String,
+        device: String,
+        goal: String,
+        nonce: String = UUID.randomUUID().toString(),
+        block: HttpRequestBuilder.() -> Unit = {},
+    ): HttpResponse = submitForm(
+        url = "/console/action",
+        formParameters = Parameters.build {
+            append("household", household)
+            append("device", device)
+            append("goal", goal)
+            append("nonce", nonce)
+        },
+    ) {
+        header("Cookie", "hopa_admin=$token")
+        block()
+    }
+
     // -- tests --------------------------------------------------------------
 
     @Test
@@ -703,6 +723,96 @@ class ConsoleTest {
         assertFalse(audit.second.containsValue(phone), "the reveal line must not carry the phone")
     }
 
+    // -- send an action -----------------------------------------------------
+
+    @Test
+    fun `the household page shows a send-an-action form`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val html = client.console(admin.token, "/console/lookup?query=${fixture.householdId}").bodyAsText()
+        assertTrue(html.contains("Send an action"), html)
+        assertTrue(html.contains("action=\"/console/action\""), html)
+        assertTrue(html.contains("name=\"goal\""), html)
+        assertTrue(html.contains("name=\"nonce\""), html)
+    }
+
+    @Test
+    fun `an action for a device in another household is refused with no row`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val other = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val response = client.actionForm(admin.token, fixture.householdId, other.deviceId, "goal")
+        assertEquals(HttpStatusCode.Forbidden, response.status)
+        assertEquals(0, taskCount(fixture.householdId))
+        assertTrue(events.none { it.first == "admin.action.send" }, "no audit line may be written")
+    }
+
+    @Test
+    fun `an empty goal is refused with 422`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val response = client.actionForm(admin.token, fixture.householdId, fixture.deviceId, "   ")
+        assertEquals(HttpStatusCode.UnprocessableEntity, response.status)
+        assertEquals(0, taskCount(fixture.householdId))
+    }
+
+    @Test
+    fun `the status page shows the state and never the goal text`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val goal = "secret goal ${UUID.randomUUID()}"
+        val accepted = client.actionForm(admin.token, fixture.householdId, fixture.deviceId, goal)
+        assertEquals(HttpStatusCode.Accepted, accepted.status)
+        assertFalse(accepted.bodyAsText().contains(goal), "the accepted page must not render the goal")
+
+        val audit = events.single { it.first == "admin.action.send" }.second
+        val taskId = audit["task_id"]!!
+        val trace = audit["trace"]!!
+
+        val status = client.console(admin.token, "/console/action/$taskId?household=${fixture.householdId}")
+        assertEquals(HttpStatusCode.OK, status.status)
+        val html = status.bodyAsText()
+        assertTrue(html.contains("queued"), html)
+        assertTrue(html.contains(trace), html)
+        assertFalse(html.contains(goal), "the status page must never render the goal")
+    }
+
+    @Test
+    fun `a cross-site action post is refused`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val response = client.actionForm(admin.token, fixture.householdId, fixture.deviceId, "goal") {
+            header("Origin", "https://evil.example")
+        }
+        assertEquals(HttpStatusCode.Forbidden, response.status)
+        assertEquals(0, taskCount(fixture.householdId))
+    }
+
+    @Test
+    fun `a non-uuid household or device is refused with 400`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        var response = client.actionForm(admin.token, "not-a-uuid", fixture.deviceId, "goal")
+        assertEquals(HttpStatusCode.BadRequest, response.status)
+
+        response = client.actionForm(admin.token, fixture.householdId, "not-a-uuid", "goal")
+        assertEquals(HttpStatusCode.BadRequest, response.status)
+
+        assertEquals(0, taskCount(fixture.householdId))
+    }
+
     private fun base64Key(): String {
         val bytes = ByteArray(32)
         random.nextBytes(bytes)
@@ -724,6 +834,15 @@ class ConsoleTest {
             it.executeQuery().use { rows ->
                 rows.next()
                 rows.getInt(1) > 0
+            }
+        }
+    }
+
+    private fun taskCount(household: String): Int = db.tenant(household) { connection ->
+        connection.createStatement().use { statement ->
+            statement.executeQuery("select count(*) from tasks").use { rows ->
+                rows.next()
+                rows.getInt(1)
             }
         }
     }
