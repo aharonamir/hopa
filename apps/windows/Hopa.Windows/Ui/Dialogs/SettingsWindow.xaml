@@ -66,9 +66,9 @@
                                    FontSize="10" Foreground="#9A9488" Margin="0,3,0,8" TextWrapping="Wrap" />
 
                         <StackPanel x:Name="PhoneLinkIdle">
-                            <TextBlock Text="Backend" FontSize="11.5" Foreground="#6B665C" />
+                            <TextBlock Text="Server URL (default http://127.0.0.1:8080)" FontSize="11.5" Foreground="#6B665C" />
                             <TextBox x:Name="BackendUrlBox" Height="32" Margin="0,4,0,0"
-                                     ToolTip="The backend address, e.g. http://127.0.0.1:8080" />
+                                     ToolTip="HOPA_BACKEND_URL overrides this default." />
                             <Button x:Name="PairPhoneButton" Content="Pair this phone" Width="130" Height="32"
                                     HorizontalAlignment="Left" Margin="0,8,0,0" Click="PairPhone_Click" />
                         </StackPanel>

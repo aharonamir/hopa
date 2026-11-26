@@ -33,9 +33,6 @@ public sealed partial class EngineHostClient : IAsyncDisposable, IChatEngine
     /// <summary>The engine's gateway status changed (paired, online, phone).</summary>
     public event Action<JsonObject>? BackendStatusChanged;
 
-    /// <summary>A `gateway.approval.ask` frame reached the host outside a pending ask.</summary>
-    public event Action<JsonObject>? GatewayApprovalAnswered;
-
     public EngineHostClient()
     {
         var host = EngineHostProcess.Start();
@@ -425,11 +422,6 @@ public sealed partial class EngineHostClient : IAsyncDisposable, IChatEngine
                 break;
             case "backend.status":
                 BackendStatusChanged?.Invoke(message);
-                break;
-            case "gateway.approval.ask":
-                // A normal ask is answered by the pending request; this fires
-                // only for a stray (late) answer, so it is surfaced, not dropped.
-                GatewayApprovalAnswered?.Invoke(message);
                 break;
         }
     }

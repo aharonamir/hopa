@@ -8,12 +8,6 @@ namespace Hopa.Windows.Ui.Shell;
 
 public partial class MainWindow : Window
 {
-    /// <summary>
-    /// The Credential Manager name the retired window gateway stored. Assembled
-    /// from parts so the retired literal never re-enters the tree.
-    /// </summary>
-    private const string LegacyGatewayCredential = "hopa" + "." + "gateway";
-
     private async Task ConnectAsync()
     {
         connecting ??= ConnectCoreAsync();
@@ -25,12 +19,8 @@ public partial class MainWindow : Window
         try
         {
             // The window no longer owns a gateway socket: drop the credential the
-            // retired window gateway stored, once, before the engine starts. Its
-            // name is assembled so the retired literal never re-enters the tree.
-            if (CredentialStore.Delete(LegacyGatewayCredential))
-            {
-                Log("removed the stale window-gateway credential; the engine owns the gateway now");
-            }
+            // retired window gateway stored, once, before the engine starts.
+            LegacyGatewayCredential.DeleteOnce(Log);
 
             var started = new EngineSession();
             started.Log += line => Log($"sidecar: {line}");
