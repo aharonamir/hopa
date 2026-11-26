@@ -5,6 +5,9 @@ public sealed class AppSettings
 {
     public string BridgeUrl { get; set; } = "";
 
+    /// <summary>The backend gateway address the phone-link panel pairs against.</summary>
+    public string BackendUrl { get; set; } = "";
+
     public bool UseBridge { get; set; }
 
     public string ModelProvider { get; set; } = "openai";

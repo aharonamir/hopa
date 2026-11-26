@@ -24,6 +24,18 @@ public sealed partial class EngineHostClient : IAsyncDisposable, IChatEngine
     /// <summary>One action finished inside a turn; additive to protocol v1.</summary>
     public event Action<JsonObject>? StepReceived;
 
+    /// <summary>A live pairing's QR arrived (link, png, fingerprint, expiresAt).</summary>
+    public event Action<JsonObject>? BackendQrReceived;
+
+    /// <summary>A pairing reached its terminal outcome (ok, or an error).</summary>
+    public event Action<JsonObject>? BackendPairFinished;
+
+    /// <summary>The engine's gateway status changed (paired, online, phone).</summary>
+    public event Action<JsonObject>? BackendStatusChanged;
+
+    /// <summary>A `gateway.approval.ask` frame reached the host outside a pending ask.</summary>
+    public event Action<JsonObject>? GatewayApprovalAnswered;
+
     public EngineHostClient()
     {
         var host = EngineHostProcess.Start();
@@ -292,19 +304,20 @@ public sealed partial class EngineHostClient : IAsyncDisposable, IChatEngine
         });
     }
 
-    /// <summary>
-    /// P4: the host owns the gateway socket; the sidecar only learns whether a
-    /// phone peer is reachable, so it can attribute an approval honestly.
-    /// </summary>
-    public void SendGatewayState(bool paired, bool phoneOnline)
-    {
-        Send(new JsonObject
-        {
-            ["type"] = "gateway.state",
-            ["paired"] = paired,
-            ["phoneOnline"] = phoneOnline,
-        });
-    }
+    /// <summary>Start pairing this PC with the backend; the QR and the outcome arrive as events.</summary>
+    public Task<JsonObject> PairBackendAsync(string url, string name) =>
+        RequestAsync(
+            "backend.pair",
+            new JsonObject { ["url"] = url, ["name"] = name },
+            TimeSpan.FromSeconds(10));
+
+    /// <summary>Cancel a running pairing admission.</summary>
+    public Task<JsonObject> CancelPairingAsync() =>
+        RequestAsync("backend.pair.cancel", new JsonObject(), TimeSpan.FromSeconds(10));
+
+    /// <summary>The engine's view of its gateway: paired, online, and the resolved phone.</summary>
+    public Task<JsonObject> BackendStatusAsync() =>
+        RequestAsync("backend.status", new JsonObject(), TimeSpan.FromSeconds(10));
 
     public void SendDeviceResult(
         string id,
@@ -403,6 +416,20 @@ public sealed partial class EngineHostClient : IAsyncDisposable, IChatEngine
                 // Additive in v1: the turn's id lives on this message too, so
                 // it must not fall through to the pending-request switch.
                 StepReceived?.Invoke(message);
+                break;
+            case "backend.qr":
+                BackendQrReceived?.Invoke(message);
+                break;
+            case "backend.pair.result":
+                BackendPairFinished?.Invoke(message);
+                break;
+            case "backend.status":
+                BackendStatusChanged?.Invoke(message);
+                break;
+            case "gateway.approval.ask":
+                // A normal ask is answered by the pending request; this fires
+                // only for a stray (late) answer, so it is surfaced, not dropped.
+                GatewayApprovalAnswered?.Invoke(message);
                 break;
         }
     }

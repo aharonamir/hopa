@@ -99,28 +99,43 @@ internal sealed class EngineTransport
             }
 
             var type = message["type"]?.GetValue<string>() ?? "";
+
+            // A reply to one of our requests completes that request first, even
+            // when its type is also an event type: `backend.status` arrives both
+            // as a reply (with `id`) and as an event (without). Matching the id
+            // first keeps the reply from being mistaken for the event form.
+            var id = message["id"]?.GetValue<string>();
+            if (id != null && TryComplete(id, message))
+            {
+                continue;
+            }
+
             if (IsEvent(type))
             {
                 MessageReceived?.Invoke(message);
                 continue;
             }
-
-            var id = message["id"]?.GetValue<string>();
-            if (id == null)
-            {
-                continue;
-            }
-
-            TaskCompletionSource<JsonObject>? completion;
-            lock (pending)
-            {
-                pending.Remove(id, out completion);
-            }
-
-            completion?.TrySetResult(message);
         }
     }
 
+    private bool TryComplete(string id, JsonObject message)
+    {
+        TaskCompletionSource<JsonObject>? completion;
+        lock (pending)
+        {
+            if (!pending.TryGetValue(id, out completion))
+            {
+                return false;
+            }
+
+            pending.Remove(id);
+        }
+
+        completion.TrySetResult(message);
+        return true;
+    }
+
     private static bool IsEvent(string type) => type is
-        "ready" or "log" or "device.request" or "browser.request" or "approval.request" or "session" or "step";
+        "ready" or "log" or "device.request" or "browser.request" or "approval.request" or "session" or "step"
+        or "backend.qr" or "backend.pair.result" or "backend.status";
 }

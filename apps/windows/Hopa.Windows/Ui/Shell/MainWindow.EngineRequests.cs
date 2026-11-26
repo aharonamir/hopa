@@ -16,7 +16,7 @@ public partial class MainWindow : Window
         var router = new ApprovalRouter(
             askUser: request => Dispatcher.Invoke(
                 () => new ApprovalWindow(request) { Owner = this }.ShowDialog() == true),
-            phone: () => session?.Gateway,
+            phone: () => approvalPhone,
             reply: (id, allow, source) => client?.SendApprovalResult(id, allow, source),
             log: Log,
             autoApproval: autoApproval);

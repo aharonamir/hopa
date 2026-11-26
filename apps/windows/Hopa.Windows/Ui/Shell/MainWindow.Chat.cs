@@ -17,7 +17,6 @@ using Hopa.Windows.Ui.Chat;
 using Hopa.Windows.Ui.Dialogs;
 using Hopa.Windows.Integrations.Device;
 using Hopa.Windows.Integrations.Engine;
-using Hopa.Windows.Integrations.Gateway;
 using Hopa.Windows.Storage;
 using Hopa.Windows.Integrations.Voice;
 

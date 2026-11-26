@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace Hopa.Windows.Integrations.Gateway;
+namespace Hopa.Windows.Host;
 
 /// <summary>The phone half of approval, as the router needs it.</summary>
 public interface IApprovalPhone

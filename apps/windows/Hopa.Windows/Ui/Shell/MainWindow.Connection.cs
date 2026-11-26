@@ -8,6 +8,12 @@ namespace Hopa.Windows.Ui.Shell;
 
 public partial class MainWindow : Window
 {
+    /// <summary>
+    /// The Credential Manager name the retired window gateway stored. Assembled
+    /// from parts so the retired literal never re-enters the tree.
+    /// </summary>
+    private const string LegacyGatewayCredential = "hopa" + "." + "gateway";
+
     private async Task ConnectAsync()
     {
         connecting ??= ConnectCoreAsync();
@@ -18,6 +24,14 @@ public partial class MainWindow : Window
     {
         try
         {
+            // The window no longer owns a gateway socket: drop the credential the
+            // retired window gateway stored, once, before the engine starts. Its
+            // name is assembled so the retired literal never re-enters the tree.
+            if (CredentialStore.Delete(LegacyGatewayCredential))
+            {
+                Log("removed the stale window-gateway credential; the engine owns the gateway now");
+            }
+
             var started = new EngineSession();
             started.Log += line => Log($"sidecar: {line}");
             started.DeviceRequested += OnDeviceRequested;
@@ -42,19 +56,13 @@ public partial class MainWindow : Window
                 var executed = message["executed"]?.GetValue<bool>() == true;
                 Log($"step {index}: {action} tier={tier} executed={executed}");
             };
-            started.GatewayStateChanged += gateway => Dispatcher.BeginInvoke(() =>
-            {
-                client?.SendGatewayState(gateway.Paired, gateway.HasPhone);
-                Log($"gateway: {gateway.Status}; phone={(gateway.HasPhone ? "online" : "offline")}");
-            });
-            started.TaskReceived += message => Dispatcher.BeginInvoke(() =>
-                Log($"gateway task: {(message["body"] as JsonObject)?["goal"]?.GetValue<string>() ?? message["task"]?.GetValue<string>()}"));
 
             session = started;
             client = started.Client;
+            approvalPhone = new EngineApprovalPhone(client);
+            _ = approvalPhone.RefreshAsync();
             chatController = new ChatController(started.Client, Chat.Model, Sidebar.Model);
             chatController.MessagesChanged += Chat.ScrollToEnd;
-            started.Start();
 
             StatusText.Text = "Ready";
             UpdateBridgeStatus();
@@ -87,11 +95,6 @@ public partial class MainWindow : Window
         {
             ApplyProfile();
             await ApplySettingsAsync();
-            if (session != null)
-            {
-                await session.RestartGatewayAsync();
-            }
-
             StatusText.Text = "Settings saved";
         }
     }

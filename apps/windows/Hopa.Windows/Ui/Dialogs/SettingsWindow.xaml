@@ -61,15 +61,50 @@
             <ScrollViewer Grid.Column="2" Margin="16,0,0,0" VerticalScrollBarVisibility="Auto">
                 <Grid>
                     <StackPanel x:Name="GeneralPage">
-                        <TextBlock Text="Phone link (backend gateway)" FontSize="11.5" Foreground="#6B665C" />
-                        <TextBox x:Name="GatewayLinkBox" Height="32" Margin="0,4,0,0"
-                                 ToolTip="Paste the hopa://pair?... link the backend printed for this PC." />
-                        <TextBlock Text="Paste the hopa://pair link for this PC, then pair once."
-                                   FontSize="9.5" Foreground="#9A9488" Margin="0,3,0,6" />
-                        <Button x:Name="PairGatewayButton" Content="Pair this PC" Width="120" Height="32"
-                                HorizontalAlignment="Left" Click="PairGateway_Click" />
-                        <TextBlock x:Name="GatewayStatusText" FontSize="10" Foreground="#6B665C"
-                                   Margin="0,4,0,12" TextWrapping="Wrap" />
+                        <TextBlock Text="Phone link" FontSize="11.5" Foreground="#6B665C" />
+                        <TextBlock Text="Pair this PC with your HOPA phone, then approve actions from it. A QR appears here for the phone to scan."
+                                   FontSize="10" Foreground="#9A9488" Margin="0,3,0,8" TextWrapping="Wrap" />
+
+                        <StackPanel x:Name="PhoneLinkIdle">
+                            <TextBlock Text="Backend" FontSize="11.5" Foreground="#6B665C" />
+                            <TextBox x:Name="BackendUrlBox" Height="32" Margin="0,4,0,0"
+                                     ToolTip="The backend address, e.g. http://127.0.0.1:8080" />
+                            <Button x:Name="PairPhoneButton" Content="Pair this phone" Width="130" Height="32"
+                                    HorizontalAlignment="Left" Margin="0,8,0,0" Click="PairPhone_Click" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="PhoneLinkPairing" Visibility="Collapsed">
+                            <Image x:Name="QrImage" Width="220" Height="220" Stretch="Uniform"
+                                   HorizontalAlignment="Left" Margin="0,0,0,8" />
+                            <TextBlock Text="Fingerprint" FontSize="11.5" Foreground="#6B665C" />
+                            <TextBlock x:Name="FingerprintText" FontSize="11" Foreground="#1C1B18"
+                                       FontFamily="Cascadia Mono" Margin="0,2,0,0" />
+                            <TextBlock x:Name="CountdownText" FontSize="10" Foreground="#6B665C" Margin="0,6,0,0" />
+                            <Button x:Name="CancelPairingButton" Content="Cancel" Width="100" Height="32"
+                                    HorizontalAlignment="Left" Margin="0,8,0,0" Click="CancelPairing_Click" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="PhoneLinkConnected" Visibility="Collapsed">
+                            <TextBlock Text="Connected" FontSize="13" FontWeight="SemiBold" Foreground="#1C1B18" />
+                            <TextBlock x:Name="ConnectedDeviceText" FontSize="10" Foreground="#6B665C"
+                                       Margin="0,4,0,0" TextWrapping="Wrap" />
+                            <TextBlock x:Name="ConnectedHouseholdText" FontSize="10" Foreground="#6B665C"
+                                       Margin="0,2,0,0" TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="PhoneLinkFailed" Visibility="Collapsed">
+                            <TextBlock Text="Pairing failed" FontSize="13" FontWeight="SemiBold" Foreground="#1C1B18" />
+                            <TextBlock x:Name="FailureReasonText" FontSize="10" Foreground="#6B665C"
+                                       Margin="0,4,0,0" TextWrapping="Wrap" />
+                            <Button x:Name="RetryFailedButton" Content="Retry" Width="100" Height="32"
+                                    HorizontalAlignment="Left" Margin="0,8,0,0" Click="Retry_Click" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="PhoneLinkExpired" Visibility="Collapsed">
+                            <TextBlock Text="Pairing expired" FontSize="13" FontWeight="SemiBold" Foreground="#1C1B18" />
+                            <Button x:Name="RetryExpiredButton" Content="Retry" Width="100" Height="32"
+                                    HorizontalAlignment="Left" Margin="0,8,0,0" Click="Retry_Click" />
+                        </StackPanel>
 
                         <TextBlock Text="Bridge" FontSize="11.5" Foreground="#6B665C" />
                         <TextBox x:Name="BridgeUrlBox" Height="32" Margin="0,4,0,0" />

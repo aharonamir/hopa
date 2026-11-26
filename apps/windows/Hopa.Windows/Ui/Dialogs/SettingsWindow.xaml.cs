@@ -1,12 +1,14 @@
 ﻿using System.IO;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using System.Linq;
 using System.Text.Json.Nodes;
 using Hopa.Windows.Integrations.Device;
 using Hopa.Windows.Integrations.Engine;
-using Hopa.Windows.Integrations.Gateway;
 using Hopa.Windows.Storage;
 using Hopa.Windows.Ui.Shell;
 
@@ -21,6 +23,9 @@ public partial class SettingsWindow : Window
     private readonly SettingsStore store = new();
     private readonly EngineHostClient? engine;
     private readonly WindowsDevice? device;
+    private readonly PhoneLinkPanelState phoneLink = new();
+    private readonly DispatcherTimer countdown = new() { Interval = TimeSpan.FromSeconds(1) };
+    private DateTimeOffset? expiresAt;
     private bool loaded;
     private bool loadingSettings;
 
@@ -33,6 +38,14 @@ public partial class SettingsWindow : Window
         this.engine = engine;
         this.device = device;
         InitializeComponent();
+        if (engine != null)
+        {
+            engine.BackendQrReceived += OnBackendQr;
+            engine.BackendPairFinished += OnBackendPairFinished;
+        }
+
+        countdown.Tick += Countdown_Tick;
+        Closed += (_, _) => Detach();
         LoadSettings();
         SettingsNav.SelectedIndex = 0;
         Loaded += async (_, _) => await RefreshAllAsync();
@@ -61,10 +74,7 @@ public partial class SettingsWindow : Window
         ModelKeyBox.Password = CredentialStore.Read("hopa.model.key");
         Select(ToneBox, settings.Tone);
         ProfileStatus.Text = $"Current: {settings.Profile}";
-        var gateway = GatewayCredentials.Load();
-        GatewayStatusText.Text = gateway == null
-            ? "Not paired. Pairing is the first step for phone approval."
-            : $"Paired as {gateway.DeviceId}.";
+        BackendUrlBox.Text = settings.BackendUrl;
         AboutText.Text =
             "HOPA for Windows\n" +
             $"Version {typeof(SettingsWindow).Assembly.GetName().Version}\n\n" +
@@ -90,6 +100,7 @@ public partial class SettingsWindow : Window
         await RefreshRecipesAsync();
         await RefreshHistoryAsync();
         await RefreshPrivacyAsync();
+        await RefreshPhoneLinkAsync();
         RefreshNotifications();
     }
 
@@ -718,30 +729,193 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private async void PairGateway_Click(object sender, RoutedEventArgs e)
+    private async void PairPhone_Click(object sender, RoutedEventArgs e) => await StartPairingAsync();
+
+    private async void Retry_Click(object sender, RoutedEventArgs e) => await StartPairingAsync();
+
+    private async void CancelPairing_Click(object sender, RoutedEventArgs e)
     {
-        var link = GatewayLinkBox.Text.Trim();
-        if (link.Length == 0)
+        countdown.Stop();
+        expiresAt = null;
+        phoneLink.Cancel();
+        RenderPhoneLink();
+        if (engine != null)
         {
-            GatewayStatusText.Text = "Paste the hopa://pair link first.";
+            try
+            {
+                await engine.CancelPairingAsync();
+            }
+            catch (Exception)
+            {
+                // The engine owns the admission; a failed cancel leaves it to time out.
+            }
+        }
+    }
+
+    private async Task StartPairingAsync()
+    {
+        if (engine == null)
+        {
             return;
         }
 
-        PairGatewayButton.IsEnabled = false;
-        GatewayStatusText.Text = "Pairing...";
+        var url = BackendUrlBox.Text.Trim();
+        if (url.Length == 0)
+        {
+            phoneLink.Fail("type the backend address first");
+            RenderPhoneLink();
+            return;
+        }
+
+        phoneLink.BeginPairing();
+        RenderPhoneLink();
         try
         {
-            var credentials = await GatewayPairing.PairAsync(link, Environment.MachineName);
-            GatewayLinkBox.Clear();
-            GatewayStatusText.Text = $"Paired as {credentials.DeviceId}.";
+            var reply = await engine.PairBackendAsync(url, Environment.MachineName);
+            if (reply["accepted"]?.GetValue<bool>() != true)
+            {
+                countdown.Stop();
+                expiresAt = null;
+                phoneLink.Fail(reply["error"]?.GetValue<string>() ?? "pairing refused");
+                RenderPhoneLink();
+            }
         }
         catch (Exception error)
         {
-            GatewayStatusText.Text = error.Message;
+            countdown.Stop();
+            expiresAt = null;
+            phoneLink.Fail(error.Message);
+            RenderPhoneLink();
         }
-        finally
+    }
+
+    private async Task RefreshPhoneLinkAsync()
+    {
+        if (engine == null)
         {
-            PairGatewayButton.IsEnabled = true;
+            RenderPhoneLink();
+            return;
+        }
+
+        try
+        {
+            phoneLink.ShowStatus(await engine.BackendStatusAsync());
+        }
+        catch (Exception)
+        {
+            // A failed status probe leaves the panel idle, not failed.
+        }
+
+        RenderPhoneLink();
+    }
+
+    private void OnBackendQr(JsonObject qr)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            phoneLink.ShowQr(qr);
+            SetQrImage(phoneLink.QrPngBase64);
+            StartCountdown(phoneLink.ExpiresAt);
+            RenderPhoneLink();
+        });
+    }
+
+    private void OnBackendPairFinished(JsonObject result)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            countdown.Stop();
+            expiresAt = null;
+            phoneLink.Finish(result);
+            RenderPhoneLink();
+        });
+    }
+
+    private void Countdown_Tick(object? sender, EventArgs e)
+    {
+        if (expiresAt is not DateTimeOffset deadline)
+        {
+            return;
+        }
+
+        var remaining = deadline - DateTimeOffset.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+        {
+            countdown.Stop();
+            phoneLink.Expire();
+            RenderPhoneLink();
+            return;
+        }
+
+        CountdownText.Text = $"Expires in {FormatCountdown(remaining)}";
+    }
+
+    private void SetQrImage(string base64)
+    {
+        if (base64.Length == 0)
+        {
+            QrImage.Source = null;
+            return;
+        }
+
+        try
+        {
+            var image = new BitmapImage();
+            using var stream = new MemoryStream(Convert.FromBase64String(base64));
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            QrImage.Source = image;
+        }
+        catch (Exception)
+        {
+            QrImage.Source = null;
+        }
+    }
+
+    private void StartCountdown(string expiresAtText)
+    {
+        if (!DateTimeOffset.TryParse(expiresAtText, null, DateTimeStyles.AssumeUniversal, out var deadline))
+        {
+            expiresAt = null;
+            countdown.Stop();
+            CountdownText.Text = "";
+            return;
+        }
+
+        expiresAt = deadline;
+        Countdown_Tick(this, EventArgs.Empty);
+        countdown.Start();
+    }
+
+    private static string FormatCountdown(TimeSpan remaining) =>
+        remaining.TotalSeconds >= 60
+            ? $"{(int)remaining.TotalMinutes}:{remaining.Seconds:00}"
+            : $"{remaining.Seconds}s";
+
+    private void RenderPhoneLink()
+    {
+        PhoneLinkIdle.Visibility = phoneLink.Phase == PhoneLinkPhase.Idle ? Visibility.Visible : Visibility.Collapsed;
+        PhoneLinkPairing.Visibility = phoneLink.Phase == PhoneLinkPhase.Pairing ? Visibility.Visible : Visibility.Collapsed;
+        PhoneLinkConnected.Visibility = phoneLink.Phase == PhoneLinkPhase.Connected ? Visibility.Visible : Visibility.Collapsed;
+        PhoneLinkFailed.Visibility = phoneLink.Phase == PhoneLinkPhase.Failed ? Visibility.Visible : Visibility.Collapsed;
+        PhoneLinkExpired.Visibility = phoneLink.Phase == PhoneLinkPhase.Expired ? Visibility.Visible : Visibility.Collapsed;
+
+        FingerprintText.Text = phoneLink.Fingerprint;
+        FailureReasonText.Text = phoneLink.FailureReason;
+        ConnectedDeviceText.Text = phoneLink.DeviceId.Length > 0 ? $"Device: {phoneLink.DeviceId}" : "";
+        ConnectedHouseholdText.Text = phoneLink.HouseholdId.Length > 0 ? $"Household: {phoneLink.HouseholdId}" : "";
+    }
+
+    private void Detach()
+    {
+        countdown.Stop();
+        if (engine != null)
+        {
+            engine.BackendQrReceived -= OnBackendQr;
+            engine.BackendPairFinished -= OnBackendPairFinished;
         }
     }
 
@@ -759,6 +933,7 @@ public partial class SettingsWindow : Window
     {
         var settings = store.Load();
         settings.BridgeUrl = BridgeUrlBox.Text.Trim();
+        settings.BackendUrl = BackendUrlBox.Text.Trim();
         settings.UseBridge = PhoneTargetRadio.IsChecked == true;
         settings.ModelProvider = Value(ProviderBox, "openai");
         settings.ModelBaseUrl = BaseUrlBox.Text.Trim();
