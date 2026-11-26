@@ -14,6 +14,7 @@ import com.hopa.backend.http.respondError
 import com.hopa.backend.pairing.Tokens
 import com.hopa.backend.pairing.remoteAddress
 import com.hopa.backend.store.DeviceInventory
+import io.ktor.http.ContentType
 import io.ktor.http.Cookie
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -22,7 +23,9 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.html.respondHtml
 import io.ktor.server.request.header
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondRedirect
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -43,19 +46,54 @@ import kotlinx.serialization.json.JsonObject
 /** The states after which an action status page stops auto-refreshing. */
 private val TERMINAL_ACTION_STATES = setOf("done", "failed", "cancelled")
 
+/** One allowlisted console asset: its bytes and the content type to serve them as. */
+private data class Asset(val body: ByteArray, val type: ContentType)
+
+/**
+ * The console's three committed assets, read once from the classpath. The
+ * allowlist below serves only these; the 381 KB source image is never on it.
+ */
+private object ConsoleAssets {
+    val css: ByteArray = read("/console/app.css")
+    val mark80: ByteArray = read("/console/mark-80.png")
+    val favicon: ByteArray = read("/console/favicon-32.png")
+
+    private fun read(path: String): ByteArray =
+        ConsoleAssets::class.java.getResourceAsStream(path)
+            ?.use { it.readBytes() }
+            ?: error("$path is missing from the backend resources")
+}
+
 fun Application.consoleRoutes(config: ServerConfig) {
     val diag = DiagSender.from(config)
     val actions = AdminActionSender.from(config)
 
     routing {
+        // Public: the stylesheet and the two icon derivatives must load on the
+        // sign-in page too. Allowlisted by name — no path join, no listing.
+        get("/console/assets/{name}") {
+            val asset = when (call.parameters["name"]) {
+                "app.css" -> Asset(ConsoleAssets.css, ContentType.Text.CSS)
+                "mark-80.png" -> Asset(ConsoleAssets.mark80, ContentType.Image.PNG)
+                "favicon-32.png" -> Asset(ConsoleAssets.favicon, ContentType.Image.PNG)
+                else -> null
+            } ?: run {
+                call.respond(HttpStatusCode.NotFound)
+                return@get
+            }
+            call.response.header(HttpHeaders.CacheControl, "public, max-age=86400")
+            call.response.header("X-Content-Type-Options", "nosniff")
+            call.respondBytes(asset.body, asset.type)
+        }
+
         get("/console/sign-in") {
-            call.respondHtml(HttpStatusCode.OK, ConsoleViews.signIn(error = false))
+            call.respondHtml(HttpStatusCode.OK, ConsoleViews.signIn(error = false, shell = shell(config, null)))
         }
 
         post("/console/sign-in") {
             val sessions = config.adminSessions
             if (sessions == null) {
-                call.respondHtml(HttpStatusCode.Unauthorized, ConsoleViews.signIn(error = true))
+                call.respondHtml(HttpStatusCode.Unauthorized, ConsoleViews.signIn(error = true, shell = shell(config, null)))
                 return@post
             }
             // Login CSRF: a cross-site form POST could otherwise sign this
@@ -94,7 +132,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
                 }
 
                 is AdminSessionOutcome.Refused ->
-                    call.respondHtml(HttpStatusCode.Unauthorized, ConsoleViews.signIn(error = true))
+                    call.respondHtml(HttpStatusCode.Unauthorized, ConsoleViews.signIn(error = true, shell = shell(config, null)))
             }
         }
 
@@ -102,7 +140,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             val admin = call.consoleAdminOrRedirect(config) ?: return@get
             call.respondHtml(
                 HttpStatusCode.OK,
-                ConsoleViews.index(version = config.version, db = config.db.status()),
+                ConsoleViews.overview(overviewStats(config), shell(config, admin)),
             )
         }
 
@@ -110,7 +148,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             val admin = call.consoleAdminOrRedirect(config) ?: return@get
             val lookup = config.householdLookup
             if (lookup == null) {
-                call.respondHtml(HttpStatusCode.ServiceUnavailable, ConsoleViews.error(503, "household lookup is not configured"))
+                call.respondHtml(HttpStatusCode.ServiceUnavailable, ConsoleViews.error(503, "household lookup is not configured", shell(config, admin)))
                 return@get
             }
             val query = call.request.queryParameters["query"]?.trim().orEmpty()
@@ -118,14 +156,14 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (query.isEmpty()) {
                 call.respondHtml(
                     HttpStatusCode.OK,
-                    ConsoleViews.lookupForm("Enter a phone number, member id or household id."),
+                    ConsoleViews.lookupForm("Enter a phone number, member id or household id.", shell(config, admin)),
                 )
                 return@get
             }
             if (Phones.normalize(query) == null && !UUID_PATTERN.matches(query)) {
                 call.respondHtml(
                     HttpStatusCode.BadRequest,
-                    ConsoleViews.lookupError(query, "query must be an E.164 phone number or a uuid"),
+                    ConsoleViews.lookupError(query, "query must be an E.164 phone number or a uuid", shell(config, admin)),
                 )
                 return@get
             }
@@ -144,7 +182,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
                     fullPhone = if (reveal) row.phone else null,
                 )
             }
-            call.respondHtml(HttpStatusCode.OK, ConsoleViews.lookupResults(query, rows))
+            call.respondHtml(HttpStatusCode.OK, ConsoleViews.lookupResults(query, rows, shell(config, admin)))
         }
 
         get("/console/phones") {
@@ -153,7 +191,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (list == null) {
                 call.respondHtml(
                     HttpStatusCode.ServiceUnavailable,
-                    ConsoleViews.error(503, "device inventory is not configured"),
+                    ConsoleViews.error(503, "device inventory is not configured", shell(config, admin)),
                 )
                 return@get
             }
@@ -190,6 +228,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
                             fullPhone = if (reveal == row.deviceId) row.phone else null,
                         )
                     },
+                    shell(config, admin),
                 ),
             )
         }
@@ -200,22 +239,22 @@ fun Application.consoleRoutes(config: ServerConfig) {
                 .takeIf { UUID_PATTERN.matches(it) }
                 ?.let { UUID.fromString(it).toString() }
             if (deviceId == null) {
-                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "device id must be a uuid"))
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "device id must be a uuid", shell(config, admin)))
                 return@get
             }
             val household = call.householdOrNull()
             if (household == null) {
-                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid"))
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid", shell(config, admin)))
                 return@get
             }
             val inventory = config.devices as? DeviceInventory
             if (inventory == null) {
-                call.respondHtml(HttpStatusCode.ServiceUnavailable, ConsoleViews.error(503, "device inventory is not configured"))
+                call.respondHtml(HttpStatusCode.ServiceUnavailable, ConsoleViews.error(503, "device inventory is not configured", shell(config, admin)))
                 return@get
             }
             val row = inventory.adminList(household).firstOrNull { it.id == deviceId }
             if (row == null) {
-                call.respondHtml(HttpStatusCode.NotFound, ConsoleViews.error(404, "no such device in this household"))
+                call.respondHtml(HttpStatusCode.NotFound, ConsoleViews.error(404, "no such device in this household", shell(config, admin)))
                 return@get
             }
             call.respondHtml(
@@ -230,6 +269,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
                         online = config.registry.online(row.id),
                     ),
                     household = household,
+                    shell = shell(config, admin),
                 ),
             )
         }
@@ -240,7 +280,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
                 .takeIf { UUID_PATTERN.matches(it) }
                 ?.let { UUID.fromString(it).toString() }
             if (deviceId == null) {
-                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "device id must be a uuid"))
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "device id must be a uuid", shell(config, admin)))
                 return@post
             }
             val params = try {
@@ -257,19 +297,19 @@ fun Application.consoleRoutes(config: ServerConfig) {
                 ?.takeIf { UUID_PATTERN.matches(it) }
                 ?.let { UUID.fromString(it).toString() }
             if (household == null) {
-                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid"))
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid", shell(config, admin)))
                 return@post
             }
             val type = params["type"].orEmpty()
             when (val result = diag.send(admin.adminId, deviceId, household, type, JsonObject(emptyMap()))) {
                 is DiagSender.Result.Accepted -> call.respondHtml(
                     HttpStatusCode.Accepted,
-                    ConsoleViews.diagAccepted(result.taskId, result.trace, result.state, deviceId),
+                    ConsoleViews.diagAccepted(result.taskId, result.trace, result.state, deviceId, shell(config, admin)),
                 )
 
                 is DiagSender.Result.Refused -> call.respondHtml(
                     result.status,
-                    ConsoleViews.error(result.status.value, result.message),
+                    ConsoleViews.error(result.status.value, result.message, shell(config, admin)),
                 )
             }
         }
@@ -301,7 +341,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (household == null || device == null) {
                 call.respondHtml(
                     HttpStatusCode.BadRequest,
-                    ConsoleViews.error(400, "household and device must be uuids"),
+                    ConsoleViews.error(400, "household and device must be uuids", shell(config, admin)),
                 )
                 return@post
             }
@@ -322,12 +362,13 @@ fun Application.consoleRoutes(config: ServerConfig) {
                         trace = result.trace,
                         target = device,
                         household = household,
+                        shell = shell(config, admin),
                     ),
                 )
 
                 is AdminActionSender.Result.Refused -> call.respondHtml(
                     result.status,
-                    ConsoleViews.error(result.status.value, result.message),
+                    ConsoleViews.error(result.status.value, result.message, shell(config, admin)),
                 )
             }
         }
@@ -338,17 +379,17 @@ fun Application.consoleRoutes(config: ServerConfig) {
                 .takeIf { UUID_PATTERN.matches(it) }
                 ?.let { UUID.fromString(it).toString() }
             if (taskId == null) {
-                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "task id must be a uuid"))
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "task id must be a uuid", shell(config, admin)))
                 return@get
             }
             val household = call.householdOrNull()
             if (household == null) {
-                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid"))
+                call.respondHtml(HttpStatusCode.BadRequest, ConsoleViews.error(400, "household is required and must be a uuid", shell(config, admin)))
                 return@get
             }
             val task = config.tasks.find(taskId, household)
             if (task == null) {
-                call.respondHtml(HttpStatusCode.NotFound, ConsoleViews.error(404, "no such action in this household"))
+                call.respondHtml(HttpStatusCode.NotFound, ConsoleViews.error(404, "no such action in this household", shell(config, admin)))
                 return@get
             }
             call.respondHtml(
@@ -361,6 +402,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
                     household = household,
                     createdAt = Instant.ofEpochMilli(task.ts).toString(),
                     terminal = task.state in TERMINAL_ACTION_STATES,
+                    shell = shell(config, admin),
                 ),
             )
         }
@@ -378,7 +420,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (removal == null || lookup == null) {
                 call.respondHtml(
                     HttpStatusCode.ServiceUnavailable,
-                    ConsoleViews.error(503, "account removal is not configured"),
+                    ConsoleViews.error(503, "account removal is not configured", shell(config, admin)),
                 )
                 return@post
             }
@@ -401,7 +443,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (household == null || member == null) {
                 call.respondHtml(
                     HttpStatusCode.BadRequest,
-                    ConsoleViews.error(400, "household and member are required uuids"),
+                    ConsoleViews.error(400, "household and member are required uuids", shell(config, admin)),
                 )
                 return@post
             }
@@ -410,7 +452,7 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (row == null || row.accountStatus == "none") {
                 call.respondHtml(
                     HttpStatusCode.BadRequest,
-                    ConsoleViews.error(400, "no account behind this member"),
+                    ConsoleViews.error(400, "no account behind this member", shell(config, admin)),
                 )
                 return@post
             }
@@ -421,19 +463,19 @@ fun Application.consoleRoutes(config: ServerConfig) {
             if (tail == null || typed != tail) {
                 call.respondHtml(
                     HttpStatusCode.BadRequest,
-                    ConsoleViews.error(400, "type the last four digits shown to confirm"),
+                    ConsoleViews.error(400, "type the last four digits shown to confirm", shell(config, admin)),
                 )
                 return@post
             }
             when (val outcome = removal.remove(admin.adminId, row.householdId, row.memberId)) {
                 is AccountRemoval.Outcome.Removed -> call.respondHtml(
                     HttpStatusCode.OK,
-                    ConsoleViews.removed(outcome.householdId, outcome.devices),
+                    ConsoleViews.removed(outcome.householdId, outcome.devices, shell(config, admin)),
                 )
 
                 is AccountRemoval.Outcome.Refused -> call.respondHtml(
                     HttpStatusCode.BadRequest,
-                    ConsoleViews.error(400, outcome.message),
+                    ConsoleViews.error(400, outcome.message, shell(config, admin)),
                 )
             }
         }
@@ -458,6 +500,40 @@ fun Application.consoleRoutes(config: ServerConfig) {
 private fun ApplicationCall.consoleIdentity(config: ServerConfig): AdminIdentity? {
     val token = request.cookies["hopa_admin"]?.takeIf { it.isNotEmpty() }
     return token?.let { config.adminAuth?.adminFor(it) }
+}
+
+/** The shell chrome every page shares: version, live DB state, admin email. */
+private fun shell(config: ServerConfig, admin: AdminIdentity?): Shell =
+    Shell(version = config.version, db = config.db.status(), adminEmail = admin?.email)
+
+/**
+ * The Overview's four stats and six most recent devices, computed only from the
+ * device inventory and the live registry — nothing is invented. An absent
+ * inventory (no database) is empty, never a guess.
+ */
+private fun overviewStats(config: ServerConfig): ConsoleOverview {
+    val rows = config.deviceList?.list().orEmpty()
+    val recent = rows
+        .sortedByDescending { it.lastSeenAt }
+        .take(6)
+        .map { row ->
+            ConsoleRecentDevice(
+                id = row.deviceId,
+                name = row.name,
+                platform = row.platform,
+                householdId = row.householdId,
+                lastSeenAt = row.lastSeenAt,
+                online = config.registry.online(row.deviceId),
+                revoked = row.revoked,
+            )
+        }
+    return ConsoleOverview(
+        devices = rows.size,
+        online = rows.count { config.registry.online(it.deviceId) },
+        households = rows.map { it.householdId }.toSet().size,
+        revoked = rows.count { it.revoked },
+        recent = recent,
+    )
 }
 
 /** Resolves the cookie identity, redirecting to the sign-in form when absent. */

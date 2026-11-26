@@ -32,6 +32,7 @@ import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -431,9 +432,9 @@ class ConsoleTest {
         val response = client.diagForm(admin.token, fixture.deviceId, fixture.householdId, "diag.ping")
         assertEquals(HttpStatusCode.Accepted, response.status)
         val html = response.bodyAsText()
-        assertTrue(html.contains("Task id:"), html)
-        assertTrue(html.contains("Trace:"), html)
-        assertTrue(html.contains("State:"), html)
+        assertTrue(html.contains("Task id"), html)
+        assertTrue(html.contains("Trace"), html)
+        assertTrue(html.contains("State"), html)
 
         val audits = events.filter { it.first == "diag.send" }
         assertEquals(1, audits.size)
@@ -811,6 +812,100 @@ class ConsoleTest {
         assertEquals(HttpStatusCode.BadRequest, response.status)
 
         assertEquals(0, taskCount(fixture.householdId))
+    }
+
+    // -- shell and assets ----------------------------------------------------
+
+    @Test
+    fun `the assets route serves the three files and 404s anything else`() = testApplication {
+        application { module(config()) }
+
+        val css = client.get("/console/assets/app.css")
+        assertEquals(HttpStatusCode.OK, css.status)
+        assertEquals(ContentType.Text.CSS, css.contentType()?.withoutParameters())
+        assertTrue(css.bodyAsText().contains("--paper"), "the stylesheet must carry the palette tokens")
+        assertEquals("public, max-age=86400", css.headers[HttpHeaders.CacheControl])
+        assertEquals("nosniff", css.headers["X-Content-Type-Options"])
+
+        val mark = client.get("/console/assets/mark-80.png")
+        assertEquals(HttpStatusCode.OK, mark.status)
+        assertEquals(ContentType.Image.PNG, mark.contentType()?.withoutParameters())
+        val markBytes = mark.bodyAsBytes()
+        assertTrue(markBytes.isNotEmpty())
+        assertTrue(markBytes.size < 50_000, "the 381 KB source must never be served")
+
+        val favicon = client.get("/console/assets/favicon-32.png")
+        assertEquals(HttpStatusCode.OK, favicon.status)
+        assertEquals(ContentType.Image.PNG, favicon.contentType()?.withoutParameters())
+        val faviconBytes = favicon.bodyAsBytes()
+        assertTrue(faviconBytes.isNotEmpty())
+        assertTrue(faviconBytes.size < 10_000, "the tab icon is the 32px derivative, not the source")
+
+        val missing = client.get("/console/assets/nope.css")
+        assertEquals(HttpStatusCode.NotFound, missing.status)
+    }
+
+    @Test
+    fun `every signed-in page carries the shell, the rail and the mark`() = testApplication {
+        val fixture = seedAccountHousehold()
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        for (path in listOf(
+            "/console",
+            "/console/lookup?query=${fixture.householdId}",
+            "/console/phones",
+            "/console/device/${fixture.deviceId}?household=${fixture.householdId}",
+        )) {
+            val html = client.console(admin.token, path).bodyAsText()
+            assertTrue(html.contains("/console/assets/app.css"), "$path: stylesheet link")
+            assertTrue(html.contains("/console/assets/favicon-32.png"), "$path: favicon link")
+            assertTrue(html.contains("/console/assets/mark-80.png"), "$path: rail mark")
+            assertTrue(html.contains("href=\"/console\""), "$path: Overview rail link")
+            assertTrue(html.contains("href=\"/console/lookup\""), "$path: Households rail link")
+            assertTrue(html.contains("href=\"/console/phones\""), "$path: Devices rail link")
+            assertTrue(html.contains("aria-current=\"page\""), "$path: active rail item")
+            assertTrue(html.contains("Sign out"), "$path: sign out")
+        }
+    }
+
+    @Test
+    fun `the sign-in page carries the stylesheet and favicon but no rail`() = testApplication {
+        application { module(config()) }
+
+        val html = client.get("/console/sign-in").bodyAsText()
+        assertTrue(html.contains("/console/assets/app.css"), html)
+        assertTrue(html.contains("/console/assets/favicon-32.png"), html)
+        assertFalse(html.contains("/console/assets/mark-80.png"), "the rail mark has no place on sign-in")
+        assertFalse(html.contains("Sign out"), "no session to sign out of")
+    }
+
+    @Test
+    fun `status renders as a dot and a word`() = testApplication {
+        val fixture = seedAccountHousehold()
+        addDevice(fixture.householdId, fixture.memberId, "windows", "Desk")
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val html = client.console(admin.token, "/console/lookup?query=${fixture.householdId}").bodyAsText()
+        assertTrue(html.contains("class=\"status"), html)
+        assertTrue(html.contains("class=\"dot\""), html)
+        assertTrue(html.contains("offline"), html)
+    }
+
+    @Test
+    fun `the overview shows the four real stats and the recent devices`() = testApplication {
+        val fixture = seedAccountHousehold()
+        addDevice(fixture.householdId, fixture.memberId, "windows", "Desk")
+        val admin = seedAdminSession()
+        application { module(config()) }
+
+        val html = client.console(admin.token, "/console").bodyAsText()
+        assertTrue(html.contains("Online now"), html)
+        assertTrue(html.contains("Revoked"), html)
+        assertTrue(html.contains("stat-card"), html)
+        assertTrue(html.contains("Pixel"), html)
+        assertTrue(html.contains("Desk"), html)
     }
 
     private fun base64Key(): String {
