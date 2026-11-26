@@ -328,7 +328,7 @@ class BackendGatewayTest {
 
         link.onReply!!.invoke(approvalResult(sent.task!!, allow = true))
         assertTrue(ask.await())
-        assertEquals(0, gateway.pendingApprovalCount())
+        assertFalse(gateway.hasPendingApproval())
     }
 
     @Test
@@ -342,7 +342,47 @@ class BackendGatewayTest {
 
         link.onReply!!.invoke(approvalResult(link.sent.single().task!!, allow = false))
         assertFalse(ask.await())
-        assertEquals(0, gateway.pendingApprovalCount())
+        assertFalse(gateway.hasPendingApproval())
+    }
+
+    @Test
+    fun `the acceptance ack remaps the server task id and the result matches it`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" }, clock = { 1_000 }, newId = { "task-1" })
+        gateway.attach()
+
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 5_000) }
+        runCurrent()
+
+        val sent = link.sent.single()
+        assertEquals("task-1", sent.task)
+
+        // The server reassigns the task id and reports it in the acceptance
+        // ack's body; the phone's relayed result then carries the server id.
+        link.onReply!!.invoke(serverAck("srv-1"))
+        link.onReply!!.invoke(approvalResult("srv-1", allow = true))
+        assertTrue(ask.await())
+        assertFalse(gateway.hasPendingApproval())
+    }
+
+    @Test
+    fun `a result from a different device is ignored and the ask times out`() = runTest {
+        val link = FakeLink()
+        val gateway = BackendGateway(link, contentKey, run = { "never" }, deviceId = { "pc-1" }, phoneId = { "phone-1" })
+        gateway.attach()
+
+        val ask = async { gateway.askApproval(approvalBody(), timeoutMs = 100) }
+        runCurrent()
+
+        link.onReply!!.invoke(serverAck("srv-1"))
+        link.onReply!!.invoke(
+            result(
+                "srv-1",
+                buildJsonObject { put("approval", buildJsonObject { put("allow", true) }) },
+                from = "other-device",
+            ),
+        )
+        assertFalse(ask.await())
     }
 
     @Test
@@ -352,7 +392,7 @@ class BackendGatewayTest {
         gateway.attach()
 
         assertFalse(gateway.askApproval(approvalBody(), timeoutMs = 100))
-        assertEquals(0, gateway.pendingApprovalCount())
+        assertFalse(gateway.hasPendingApproval())
     }
 
     @Test
@@ -418,7 +458,7 @@ class BackendGatewayTest {
 
         assertFalse(gateway.askApproval(approvalBody(), timeoutMs = 100))
         assertTrue(link.sent.isEmpty())
-        assertEquals(0, gateway.pendingApprovalCount())
+        assertFalse(gateway.hasPendingApproval())
     }
 
     @Test
@@ -429,7 +469,7 @@ class BackendGatewayTest {
 
         assertFalse(gateway.askApproval(approvalBody(), timeoutMs = 100))
         assertTrue(link.sent.isEmpty())
-        assertEquals(0, gateway.pendingApprovalCount())
+        assertFalse(gateway.hasPendingApproval())
     }
 
     private fun approvalBody(): JsonObject = buildJsonObject {
@@ -473,11 +513,24 @@ class BackendGatewayTest {
         body = buildJsonObject { put("state", "delivered") },
     )
 
-    private fun result(task: String, body: JsonObject): BackendEnvelope = BackendEnvelope(
+    /** The server's acceptance ack: the reassigned id lives in the body, no envelope `task`. */
+    private fun serverAck(serverTask: String): BackendEnvelope = BackendEnvelope(
+        id = "ack-$serverTask",
+        type = "task.ack",
+        ts = 1,
+        to = "pc-1",
+        body = buildJsonObject {
+            put("task", serverTask)
+            put("state", "delivered")
+            put("duplicate", false)
+        },
+    )
+
+    private fun result(task: String, body: JsonObject, from: String = "phone-1"): BackendEnvelope = BackendEnvelope(
         id = "r-$task",
         type = "task.result",
         ts = 1,
-        from = "phone-1",
+        from = from,
         to = "pc-1",
         task = task,
         body = body,

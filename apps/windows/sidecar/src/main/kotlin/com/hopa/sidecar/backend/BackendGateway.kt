@@ -5,7 +5,6 @@ import com.hopa.backend.link.BackendLink
 import com.hopa.backend.wire.BackendEnvelope
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -48,8 +47,22 @@ class BackendGateway(
         }
     }
 
-    /** Approvals awaiting a phone answer, keyed by the task id we sent. */
-    private val pending = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    /**
+     * The one approval awaiting a phone answer. Approvals are serialised by the
+     * engine turn gate and `ApprovalRouter` asks one at a time, so a single slot
+     * is enough. [serverTask] is the id the server reassigns — learned from its
+     * acceptance `task.ack` body, never from the envelope we sent.
+     */
+    private class Waiting(
+        val clientTask: String,
+        val phone: String,
+        val allow: CompletableDeferred<Boolean>,
+    ) {
+        @Volatile var serverTask: String? = null
+    }
+
+    @Volatile
+    private var waiting: Waiting? = null
 
     /** Points the link's delivery seams at this gateway. */
     fun attach() {
@@ -72,9 +85,9 @@ class BackendGateway(
      */
     suspend fun askApproval(body: JsonObject, timeoutMs: Long): Boolean {
         val to = phoneId() ?: return false
-        val taskId = newId()
-        val deferred = CompletableDeferred<Boolean>()
-        pending[taskId] = deferred
+        val clientTask = newId()
+        val request = Waiting(clientTask = clientTask, phone = to, allow = CompletableDeferred())
+        waiting = request
         try {
             try {
                 link.send(
@@ -84,33 +97,61 @@ class BackendGateway(
                         ts = clock(),
                         from = deviceId(),
                         to = to,
-                        task = taskId,
+                        task = clientTask,
                         body = body,
                     ),
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failed: Exception) {
-                warn("task.needs_approval task=$taskId send failed (${failed.javaClass.simpleName})")
+                warn("task.needs_approval task=$clientTask send failed (${failed.javaClass.simpleName})")
                 return false
             }
-            return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+            return withTimeoutOrNull(timeoutMs) { request.allow.await() } ?: false
         } finally {
-            pending.remove(taskId)
+            // Only clear the slot if this ask still owns it: a newer ask must
+            // not be cleared by a finishing one.
+            if (waiting === request) {
+                waiting = null
+            }
         }
     }
 
     /**
-     * A relayed reply. Only a `task.result` carrying a JSON-boolean
-     * `body.approval.allow` is an approval answer; ack, progress, error and a
-     * malformed body never complete a pending ask as allow.
+     * A relayed reply. An acceptance `task.ack` teaches us the server-assigned
+     * task id; a `task.result` from the phone we asked completes the ask with
+     * its boolean `body.approval.allow`. A malformed body never completes as
+     * allow, and nothing else is an answer.
      */
     private fun onReply(frame: BackendEnvelope) {
-        if (frame.type != "task.result") return
-        val taskId = frame.task ?: return
-        val deferred = pending[taskId] ?: return
+        when (frame.type) {
+            "task.ack" -> onAck(frame)
+            "task.result" -> onResult(frame)
+            else -> Unit
+        }
+    }
+
+    /** The server's acceptance ack carries the reassigned task id in its body. */
+    private fun onAck(frame: BackendEnvelope) {
+        val request = waiting ?: return
+        val serverTask = (frame.body["task"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+            ?: return
+        request.serverTask = serverTask
+    }
+
+    private fun onResult(frame: BackendEnvelope) {
+        val request = waiting ?: return
+        // A decision is only accepted from the phone we asked, never another peer.
+        if (frame.from != request.phone) return
+        if (request.serverTask != null && frame.task != request.serverTask) return
+        if (request.serverTask == null && frame.task != null) {
+            request.serverTask = frame.task
+        }
         val allow = approvalAllow(frame.body) ?: return
-        deferred.complete(allow)
+        request.allow.complete(allow)
     }
 
     /** Null unless the body carries a JSON-boolean `approval.allow`. */
@@ -121,8 +162,8 @@ class BackendGateway(
         return allow.content.toBooleanStrictOrNull()
     }
 
-    /** How many approval asks are still awaiting a phone answer. Visible for tests. */
-    internal fun pendingApprovalCount(): Int = pending.size
+    /** Whether an approval ask is still awaiting a phone answer. Visible for tests. */
+    internal fun hasPendingApproval(): Boolean = waiting != null
 
     /**
      * Handles one delivered frame and returns the reply to send, or null when
