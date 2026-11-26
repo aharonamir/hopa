@@ -10,6 +10,7 @@ import com.hopa.sidecar.protocol.Protocol
 import com.hopa.sidecar.protocol.Protocol.text
 import com.hopa.sidecar.protocol.Stdio
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -35,10 +36,14 @@ internal class BackendHandler(
     private val scope: CoroutineScope,
     private val pairingGate: PairingGate = PairingGate(),
     private val admissionFor: (sink: (QrPayload) -> Unit) -> BackendAdmission =
-        { sink -> BackendAdmission(dataDir, qr = sink) },
+        { sink -> BackendAdmission(dataDir, qr = sink, out = {}) },
 ) : MessageHandler {
-    @Volatile
-    private var job: Job? = null
+    /**
+     * The running admission, if any. An [AtomicReference] so a finishing or
+     * cancelled admission can only clear its own job (compare-and-set by
+     * identity) and can never null a newer one.
+     */
+    private val job = AtomicReference<Job?>(null)
 
     override fun handle(type: String, message: JsonObject): Boolean = when (type) {
         "backend.pair" -> handlePair(message)
@@ -60,42 +65,45 @@ internal class BackendHandler(
             return true
         }
         io.send(Protocol.backendPair(id, accepted = true))
-        job = scope.launch {
-            try {
-                admissionFor { payload -> io.send(Protocol.backendQr(payload)) }.admit(url, name)
-                val saved = sessionStore.load()
-                    ?: throw IllegalStateException("admission did not store a session")
-                val key = backendContentKey(saved)
-                    ?: throw IllegalStateException("admission stored an invalid content key")
-                gateways.start(saved, key)
-                io.send(
-                    Protocol.backendPairResult(
-                        ok = true,
-                        deviceId = saved.deviceId,
-                        householdId = saved.householdId,
-                    ),
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failed: Exception) {
-                io.log("backend pairing failed (${failed.javaClass.simpleName})")
-                io.send(Protocol.backendPairResult(ok = false, error = failed.javaClass.simpleName))
-            } finally {
-                pairingGate.finish()
-                job = null
-            }
-        }
+        job.set(
+            scope.launch {
+                try {
+                    admissionFor { payload -> io.send(Protocol.backendQr(payload)) }.admit(url, name)
+                    val saved = sessionStore.load()
+                        ?: throw IllegalStateException("admission did not store a session")
+                    val key = backendContentKey(saved)
+                        ?: throw IllegalStateException("admission stored an invalid content key")
+                    gateways.start(saved, key)
+                    io.send(
+                        Protocol.backendPairResult(
+                            ok = true,
+                            deviceId = saved.deviceId,
+                            householdId = saved.householdId,
+                        ),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failed: Exception) {
+                    io.log("backend pairing failed (${failed.javaClass.simpleName})")
+                    io.send(Protocol.backendPairResult(ok = false, error = failed.javaClass.simpleName))
+                } finally {
+                    // Clear this admission's job before releasing the gate, so a
+                    // finishing admission never clears a newer one.
+                    job.compareAndSet(coroutineContext[Job], null)
+                    pairingGate.finish()
+                }
+            },
+        )
         return true
     }
 
     private fun handleCancel(message: JsonObject): Boolean {
         val id = message.text("id")
-        val running = job
+        val running = job.getAndSet(null)
         val hadJob = running != null
         running?.cancel()
         pairingGate.finish()
         io.send(Protocol.backendPairCancelled(id, cancelled = hadJob))
-        job = null
         return true
     }
 }

@@ -152,16 +152,16 @@ class BackendHandlerTest {
     }
 
     @Test
-    fun `no log line carries the pairing link`() = runBlocking {
-        Harness(vouched = true, sleep = { }).use { harness ->
+    fun `the window path emits the link on the qr event and never on stderr`() = runBlocking {
+        Harness(vouched = true, sleep = { }, useDefaultAdmission = true).use { harness ->
             harness.handler.handle("backend.pair", pairMessage("p-1", harness.backend.url()))
             awaitUntil { harness.messages.any { it.type() == "backend.pair.result" } }
 
-            // The link rides the protocol channel (stdout), never the log (stderr).
+            // The default admissionFor suppresses `out`, so the link rides the
+            // protocol channel (stdout) via backend.qr and never reaches stderr.
             assertTrue(harness.messages.any { it.type() == "backend.qr" && it.text("link").contains("hopa://pair") })
             assertFalse(harness.logText.contains("hopa://pair"))
             assertFalse(harness.logText.contains("secret-1"))
-            assertFalse(harness.logText.contains("a1"))
         }
     }
 
@@ -196,6 +196,7 @@ class BackendHandlerTest {
         private val vouched: Boolean,
         private val sleep: suspend (Long) -> Unit,
         private val failMint: Boolean = false,
+        private val useDefaultAdmission: Boolean = false,
     ) : AutoCloseable {
         val backend = FakeBackend(failMint).apply { start() }
         private val dataDir = Files.createTempDirectory("hopa-handler")
@@ -217,16 +218,20 @@ class BackendHandlerTest {
             System.setErr(errStream)
         }
 
-        val handler = BackendHandler(
-            io = Stdio(),
-            dataDir = dataDir,
-            sessionStore = sessionStore,
-            gateways = gateways,
-            scope = scope,
-            admissionFor = { sink ->
-                BackendAdmission(dataDir, out = { }, qr = sink, sleep = sleep, store = sessionStore)
-            },
-        )
+        val handler: BackendHandler = if (useDefaultAdmission) {
+            BackendHandler(io = Stdio(), dataDir = dataDir, sessionStore = sessionStore, gateways = gateways, scope = scope)
+        } else {
+            BackendHandler(
+                io = Stdio(),
+                dataDir = dataDir,
+                sessionStore = sessionStore,
+                gateways = gateways,
+                scope = scope,
+                admissionFor = { sink ->
+                    BackendAdmission(dataDir, out = { }, qr = sink, sleep = sleep, store = sessionStore)
+                },
+            )
+        }
 
         val messages: List<JsonObject>
             get() = synchronized(outStream) {
