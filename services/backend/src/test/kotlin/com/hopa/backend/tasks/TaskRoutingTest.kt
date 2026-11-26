@@ -19,6 +19,7 @@ import java.util.UUID
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -445,6 +446,30 @@ class TaskRoutingTest {
     }
 
     @Test
+    fun `a same-nonce create that loses the remember still returns the same task id`() = runBlocking {
+        val target = identities.first { it.deviceId == "dev-pc" }
+        val store = RacingStore()
+        val router = TaskRouter(
+            store = store,
+            registry = DeviceRegistry(),
+            devices = MapDirectory(identities.associateBy { it.deviceId }),
+        )
+
+        val nonce = UUID.randomUUID().toString()
+        val first = router.createServerAction("admin-1", target, "goal one", nonce) as RouteResult.Accepted
+        assertFalse(first.duplicate)
+
+        // Simulate a concurrent create: the recall that pre-checks idempotency
+        // ran before the first insert committed (sees nothing), then its own
+        // remember lost the window. The router must recall again and return the
+        // winning task instead of a 400 E_QUEUE.
+        store.hideNextRecall = true
+        val second = router.createServerAction("admin-1", target, "goal two", nonce) as RouteResult.Accepted
+        assertTrue(second.duplicate)
+        assertEquals(first.task.id, second.task.id)
+    }
+
+    @Test
     fun `the action sender enforces tenancy and writes no row`() {
         val events = mutableListOf<Pair<String, Map<String, String>>>()
         val sender = AdminActionSender(
@@ -464,4 +489,40 @@ class TaskRoutingTest {
         assertEquals("E_TENANT", refused.code)
         assertTrue(events.none { it.first == "admin.action.send" }, "no row may be written")
     }
+}
+
+/**
+ * A store that lets a test replay the same-nonce race: one `recall` can be told
+ * to hide the committed row (the pre-check running before the winner's insert),
+ * after which the loser's `remember` returns false and the router must recall
+ * again to find the winner's task.
+ */
+private class RacingStore : TaskStore {
+    private val inner = InMemoryTaskStore()
+
+    /** When true, the next [recall] returns null to mimic a recall racing the insert. */
+    var hideNextRecall = false
+
+    override fun remember(householdId: String, messageId: String, task: TaskRecord): Boolean =
+        inner.remember(householdId, messageId, task)
+
+    override fun recall(householdId: String, messageId: String): TaskRecord? {
+        if (hideNextRecall) {
+            hideNextRecall = false
+            return null
+        }
+        return inner.recall(householdId, messageId)
+    }
+
+    override fun find(taskId: String, householdId: String): TaskRecord? = inner.find(taskId, householdId)
+
+    override fun update(task: TaskRecord) = inner.update(task)
+
+    override fun pendingFor(deviceId: String, householdId: String, now: Long): List<TaskRecord> =
+        inner.pendingFor(deviceId, householdId, now)
+
+    override fun markDelivered(taskId: String, householdId: String) = inner.markDelivered(taskId, householdId)
+
+    override fun event(taskId: String, householdId: String, kind: String, body: JsonObject, at: Long) =
+        inner.event(taskId, householdId, kind, body, at)
 }

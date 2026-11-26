@@ -102,12 +102,21 @@ public sealed class PhoneLinkPanelStateTests
     }
 
     [Fact]
-    public void CancelReturnsToIdle()
+    public void CancelReturnsToIdleAndClearsTheQr()
     {
         var state = new PhoneLinkPanelState();
         state.BeginPairing();
+        state.ShowQr(new JsonObject
+        {
+            ["fingerprint"] = "a1b2",
+            ["png"] = "AAAA",
+            ["expiresAt"] = "2026-11-26T12:00:00Z",
+        });
         state.Cancel();
 
         Assert.Equal(PhoneLinkPhase.Idle, state.Phase);
+        Assert.Equal("", state.QrPngBase64);
+        Assert.Equal("", state.Fingerprint);
+        Assert.Equal("", state.ExpiresAt);
     }
 }

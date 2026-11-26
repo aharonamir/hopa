@@ -211,10 +211,15 @@ class TaskRouter(
             type = type,
         )
         if (!store.remember(task.householdId, task.messageId, task)) {
-            return RouteResult.Refused(
-                GatewayError("E_QUEUE", "server task could not be queued"),
-                trace,
-            )
+            // A concurrent create with the same nonce won the idempotency
+            // window after our recall above came up empty: hand back the row it
+            // wrote instead of refusing a task the console already accepted.
+            val existing = store.recall(task.householdId, task.messageId)
+                ?: return RouteResult.Refused(
+                    GatewayError("E_QUEUE", "server task could not be queued"),
+                    trace,
+                )
+            return RouteResult.Accepted(existing, duplicate = true)
         }
         store.event(task.id, task.householdId, "create", body, now())
 

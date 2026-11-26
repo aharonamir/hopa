@@ -77,10 +77,10 @@ class BackendGateway(
 
     /**
      * Puts one approval question to the phone and waits for its answer. The
-     * frame mirrors the window's `task.needs_approval`
-     * (`GatewayClient.Requests.cs`): the body is `{goal, approval}` and the
-     * decision comes back as a relayed `task.result` whose `body.approval.allow`
-     * is a JSON boolean. A missing phone, a send failure, a timeout and a
+     * frame mirrors the engine's `gateway.approval.ask` request — the body is
+     * `{goal, approval}` built by [GatewayHost.askApproval], and the decision
+     * comes back as a relayed `task.result` whose `body.approval.allow` is a
+     * JSON boolean. A missing phone, a send failure, a timeout and a
      * malformed answer all deny — never allow.
      */
     suspend fun askApproval(body: JsonObject, timeoutMs: Long): Boolean {

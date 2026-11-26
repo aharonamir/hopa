@@ -270,7 +270,10 @@ class RemoteTaskRunner(
         val failure = result.error
         if (failure != null) {
             val (code, retryable) = failureFor(failure.code)
-            val message = result.answer.ifBlank { failure.message }.take(200)
+            // A server-authored `admin.action` is status-only even on failure:
+            // the message is the stable code, never `result.answer` or
+            // `failure.message`, which `relay()` would persist as device output.
+            val message = if (task.isAdminAction()) code else result.answer.ifBlank { failure.message }.take(200)
             live.send(BackendReplies.error(task, device, code, message, retryable))
             return true
         }

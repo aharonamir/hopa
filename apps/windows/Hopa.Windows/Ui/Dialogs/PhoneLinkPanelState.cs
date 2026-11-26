@@ -95,5 +95,8 @@ public sealed class PhoneLinkPanelState
     public void Cancel()
     {
         Phase = PhoneLinkPhase.Idle;
+        Fingerprint = "";
+        QrPngBase64 = "";
+        ExpiresAt = "";
     }
 }

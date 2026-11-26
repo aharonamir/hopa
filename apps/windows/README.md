@@ -139,15 +139,17 @@ Settings window. `--turn` starts the sidecar, so `JAVA_HOME` must be set.
 
 ## Pair the phone (P4)
 
-Open **Settings → Phone link**, paste the `hopa://pair?...` link the backend
-printed for this PC, and press **Pair this PC**. The PC claims its own credential
-with `platform=windows`; the token pair is stored in Windows Credential Manager.
+Open **Settings → Phone link** and press **Pair this phone**. A QR appears in
+the panel; scan it with the phone to complete the pairing. There is no pasted
+`hopa://pair?...` link and no window socket — the engine owns the gateway
+connection and drives the QR through it. The PC claims its own credential with
+`platform=windows`; the token pair is stored in Windows Credential Manager.
 When the phone is online, an approval for a PC action is sent to it, and the
 answer is written to the run record as `approver.device = "phone"`. A dead link
 or a late answer denies, never allows.
 
-The gateway flow is in `GatewayClient.cs`; the phone side is
-`RemoteApprovalRunner.kt`. The implementation record is
+The gateway lives in the engine (`BackendGateway` in the sidecar); the
+implementation record is
 [`docs/project/evidence/P4-phonelink.md`](../../docs/project/evidence/P4-phonelink.md).
 
 ## Run the tests

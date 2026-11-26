@@ -41,8 +41,9 @@ internal fun interface GatewayStarter {
 
     /**
      * Asks the phone to approve one step. Null means no live gateway or no
-     * online phone, so the caller falls back to the person at the PC. A stub
-     * never reaches a phone, so it reports no phone.
+     * online phone, so the approval is denied — never allowed, and never a
+     * fallback to the person at the PC. A stub never reaches a phone, so it
+     * reports no phone.
      */
     suspend fun askApproval(request: JsonObject, timeoutMs: Long): Boolean? = null
 }
@@ -194,8 +195,8 @@ internal class GatewayHost(
     /**
      * Asks the phone to approve one step. Reuses [status] for the phone
      * resolution — no separate peer filter — and returns null when the gateway
-     * is not live or no phone is online, so the caller falls back to the person
-     * at the PC. The `request` carries the fields the window's approval dialog
+     * is not live or no phone is online, which the window's `ApprovalRouter`
+     * denies. The `request` carries the fields the window's approval dialog
      * shows; it becomes the frame's `approval`, with its `title` as the goal.
      */
     override suspend fun askApproval(request: JsonObject, timeoutMs: Long): Boolean? {

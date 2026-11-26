@@ -64,6 +64,37 @@ class BackendDeliveriesTest {
     }
 
     @Test
+    fun `a presence frame updates the live peers and an empty list clears them`() = runBlocking {
+        val server = MockWebServer()
+        val socket = CompletableDeferred<WebSocket>()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : FakeGateway() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    socket.complete(webSocket)
+                    webSocket.send(helloAck(id = "a1", queued = 0))
+                }
+            }),
+        )
+        val client = clientFor(server)
+        client.start(this)
+        withTimeout(5_000) { client.state.first { it is BackendState.Live } }
+        assertEquals(listOf("dev-2"), (client.state.value as BackendState.Live).peers)
+
+        val live = withTimeout(5_000) { socket.await() }
+        live.send(presence(peers = listOf("dev-2", "dev-3")))
+        withTimeout(5_000) {
+            client.state.first { it is BackendState.Live && it.peers == listOf("dev-2", "dev-3") }
+        }
+
+        live.send(presence(peers = emptyList()))
+        withTimeout(5_000) {
+            client.state.first { it is BackendState.Live && it.peers.isEmpty() }
+        }
+        client.stop()
+        server.shutdown()
+    }
+
+    @Test
     fun `an admin action is handed to onTask and never to the reply or diagnostic seams`() = runBlocking {
         val received = CompletableDeferred<BackendEnvelope>()
         val replies = AtomicInteger()
@@ -497,6 +528,11 @@ class BackendDeliveriesTest {
     private fun adminAction(): String = """{"v":1,"id":"m1","type":"admin.action","ts":2,"from":"server","to":"dev-1",
         "task":"task-1","trace":"$TRACE","body":{"goal":"open settings"}}
     """.trimIndent()
+
+    private fun presence(peers: List<String>): String =
+        """{"v":1,"id":"p1","type":"presence","ts":2,
+        "body":{"device":"dev-2","online":true,"peers":${peers.joinToString(", ", "[", "]") { "\"$it\"" }}}}
+        """.trimIndent()
 
     private fun reply(type: String, task: String): String =
         """{"v":1,"id":"msg-$task","type":"$type","ts":2,"from":"dev-9","to":"dev-1",

@@ -137,6 +137,29 @@ class RemoteTaskRunnerTest {
     }
 
     @Test
+    fun `a failing admin action replies with the stable code and no answer text`() = runBlocking {
+        val fixture = Fixture(
+            locked = false,
+            foreground = false,
+            result = TurnResult(
+                answer = "The model failed with a private detail.",
+                error = HopaError(ErrorCodes.MODEL, "a private failure detail"),
+            ),
+        )
+
+        fixture.runner.handle(adminActionDelivery("t-admin-fail"))
+
+        assertEquals(listOf("task.ack", "task.error"), fixture.link.frames.map { it.type })
+        val reply = fixture.link.frames[1]
+        assertEquals("task.error", reply.type)
+        assertEquals("E_MODEL", reply.body["code"]?.jsonPrimitive?.contentOrNull)
+        // The message is the stable code, never the answer or the failure
+        // detail, so `relay()` persists nothing a device produced.
+        assertEquals("E_MODEL", reply.body["message"]?.jsonPrimitive?.contentOrNull)
+        assertFalse(reply.body["message"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("private"))
+    }
+
+    @Test
     fun `a visible HOPA posts no approval notice`() = runBlocking {
         val fixture = Fixture(locked = false, foreground = true)
 

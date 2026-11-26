@@ -192,6 +192,13 @@ class BackendClient(
             )
             "pong" -> pongs.trySend(Unit)
             "ping" -> answerPing(webSocket, frame)
+            // A peer joined or left: re-emit `Live` with the server's roster so
+            // the state collector re-resolves the phone. Ignored before `Live` —
+            // the hello ack is the only thing that may enter that state.
+            "presence" -> {
+                val live = _state.value as? BackendState.Live ?: return
+                _state.value = live.copy(peers = peersOf(frame))
+            }
             "task.create" -> dispatch(frame, onTask)
             "admin.action" -> dispatch(frame, onTask)
             "task.needs_approval" -> dispatchApproval(frame)

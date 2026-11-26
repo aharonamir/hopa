@@ -64,8 +64,8 @@ select {
 }
 
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
 }
 
 ::-webkit-scrollbar-thumb {
@@ -126,7 +126,7 @@ a:hover {
 .topbar-meta {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   font-size: 13px;
   color: var(--ink-2);
   white-space: nowrap;
@@ -139,12 +139,12 @@ a:hover {
 .dbstate {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .dbstate .dot {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 .dbstate-ok {
@@ -246,7 +246,7 @@ a:hover {
 }
 
 .rail-item.active a {
-  color: var(--accent-ink);
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -438,12 +438,12 @@ tbody tr:hover td {
 .status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-size: 12px;
   line-height: 1;
   background: var(--surface);
   border-radius: 999px;
-  padding: 5px 10px;
+  padding: 4px 12px;
   white-space: nowrap;
 }
 
@@ -522,7 +522,7 @@ tbody tr:hover td {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-2);
-  margin: 0 0 6px;
+  margin: 0 0 8px;
 }
 
 .field-input {

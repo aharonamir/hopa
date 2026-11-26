@@ -738,6 +738,9 @@ public partial class SettingsWindow : Window
         countdown.Stop();
         expiresAt = null;
         phoneLink.Cancel();
+        // A cancelled session's QR must not linger into the next, slower
+        // pairing: clear the image now, not when the next QR eventually lands.
+        QrImage.Source = null;
         RenderPhoneLink();
         if (engine != null)
         {
