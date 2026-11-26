@@ -24,6 +24,16 @@ interface BackendLink {
 
     /** A `task.needs_approval` delivery: show the question, not run a goal. */
     var onApproval: (suspend (BackendEnvelope) -> Unit)?
+
+    /**
+     * Task replies addressed to this device (`task.ack`, `task.progress`,
+     * `task.result`, `task.error`). The Android app leaves this null; the
+     * sidecar wires it to the waiter for an approval it asked a phone.
+     */
+    var onReply: (suspend (BackendEnvelope) -> Unit)?
+        get() = null
+        set(@Suppress("UNUSED_PARAMETER") value) {}
+
     fun start(scope: CoroutineScope)
     suspend fun stop()
 

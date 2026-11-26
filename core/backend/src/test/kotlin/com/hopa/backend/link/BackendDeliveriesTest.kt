@@ -192,6 +192,81 @@ class BackendDeliveriesTest {
     }
 
     @Test
+    fun `reply frames reach onReply and never the delivery seams`() = runBlocking {
+        val handled = CompletableDeferred<Unit>()
+        val received = mutableListOf<BackendEnvelope>()
+        val tasks = AtomicInteger()
+        val diagnostics = AtomicInteger()
+        val approvals = AtomicInteger()
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : FakeGateway() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(helloAck(id = "a1", queued = 0))
+                    webSocket.send(reply("task.ack", "task-1"))
+                    webSocket.send(reply("task.progress", "task-2"))
+                    webSocket.send(reply("task.result", "task-3"))
+                    webSocket.send(reply("task.error", "task-4"))
+                }
+            }),
+        )
+        val client = clientFor(server)
+        client.onTask = { tasks.incrementAndGet() }
+        client.onDiagnostic = { diagnostics.incrementAndGet() }
+        client.onApproval = { approvals.incrementAndGet() }
+        client.onReply = { frame ->
+            synchronized(received) {
+                received += frame
+                if (received.size == 4) handled.complete(Unit)
+            }
+        }
+        client.start(this)
+        withTimeout(5_000) { handled.await() }
+        assertEquals(
+            listOf("task.ack", "task.progress", "task.result", "task.error"),
+            received.map { it.type },
+        )
+        assertEquals(listOf("task-1", "task-2", "task-3", "task-4"), received.map { it.task })
+        assertEquals(0, tasks.get(), "a reply reached the goal-bearing task handler")
+        assertEquals(0, diagnostics.get(), "a reply reached the diagnostic handler")
+        assertEquals(0, approvals.get(), "a reply reached the approval handler")
+        client.stop()
+        server.shutdown()
+    }
+
+    @Test
+    fun `reply frames without an onReply handler keep the link live`() = runBlocking {
+        val tasks = AtomicInteger()
+        val diagnostics = AtomicInteger()
+        val approvals = AtomicInteger()
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : FakeGateway() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(helloAck(id = "a1", queued = 0))
+                    webSocket.send(reply("task.ack", "task-1"))
+                    webSocket.send(reply("task.progress", "task-2"))
+                    webSocket.send(reply("task.result", "task-3"))
+                    webSocket.send(reply("task.error", "task-4"))
+                }
+            }),
+        )
+        val client = clientFor(server)
+        client.onTask = { tasks.incrementAndGet() }
+        client.onDiagnostic = { diagnostics.incrementAndGet() }
+        client.onApproval = { approvals.incrementAndGet() }
+        client.start(this)
+        withTimeout(5_000) { client.state.first { it is BackendState.Live } }
+        delay(300) // a localhost frame is read in microseconds; this is ample
+        assertTrue(client.state.value is BackendState.Live, "an unhandled reply killed the link")
+        assertEquals(0, tasks.get(), "a reply reached the goal-bearing task handler")
+        assertEquals(0, diagnostics.get(), "a reply reached the diagnostic handler")
+        assertEquals(0, approvals.get(), "a reply reached the approval handler")
+        client.stop()
+        server.shutdown()
+    }
+
+    @Test
     fun `a slow handler does not stall the socket reader`() = runBlocking {
         val gate = CompletableDeferred<Unit>()
         val handled = CompletableDeferred<Unit>()
@@ -388,6 +463,11 @@ class BackendDeliveriesTest {
     private fun delivery(): String = """{"v":1,"id":"m1","type":"task.create","ts":2,"from":"dev-9","to":"dev-1",
         "task":"task-1","trace":"$TRACE","body":{"goal":"open settings"}}
     """.trimIndent()
+
+    private fun reply(type: String, task: String): String =
+        """{"v":1,"id":"msg-$task","type":"$type","ts":2,"from":"dev-9","to":"dev-1",
+        "task":"$task","trace":"$TRACE","body":{}}
+        """.trimIndent()
 
     private fun diag(type: String, task: String): String =
         """{"v":1,"id":"msg-$task","type":"$type","ts":2,"from":"server","to":"dev-1",

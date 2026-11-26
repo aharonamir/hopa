@@ -34,9 +34,11 @@ import java.util.concurrent.TimeUnit
  * Holds one `/v1/gateway` WebSocket: bearer token in the handshake header,
  * `device.hello` as the first frame, `Live` once the ack arrives. A frame that
  * cannot be decoded is ignored so a malformed message never costs the socket.
- * A delivered `task.create` is handed to [onTask] and a plaintext `diag.*` to
- * [onDiagnostic] on the session's coroutine scope, so a slow handler neither
- * stalls the reader nor dies when the socket reconnects.
+ * A delivered `task.create` is handed to [onTask], a plaintext `diag.*` to
+ * [onDiagnostic], `task.needs_approval` to [onApproval], and a task reply
+ * (`task.ack`, `task.progress`, `task.result`, `task.error`) to [onReply] on the
+ * session's coroutine scope, so a slow handler neither stalls the reader nor
+ * dies when the socket reconnects.
  *
  * A `1008 E_AUTH` close refreshes the credentials once; a null refresh asks for
  * pairing instead of retrying, because a rotated token may never be presented
@@ -64,6 +66,9 @@ class BackendClient(
 
     @Volatile
     override var onApproval: (suspend (BackendEnvelope) -> Unit)? = null
+
+    @Volatile
+    override var onReply: (suspend (BackendEnvelope) -> Unit)? = null
 
     private var job: Job? = null
 
@@ -190,6 +195,7 @@ class BackendClient(
             "task.create" -> dispatch(frame, onTask)
             "task.needs_approval" -> dispatchApproval(frame)
             "diag.ping", "diag.state", "diag.reset" -> dispatch(frame, onDiagnostic)
+            "task.ack", "task.progress", "task.result", "task.error" -> dispatch(frame, onReply)
         }
     }
 
