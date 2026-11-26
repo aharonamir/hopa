@@ -53,6 +53,14 @@ services:
           property: connectionString
       - key: HOPA_BOOTSTRAP_TOKEN
         sync: false
+      # The console admin is seeded (or its password rotated) on every boot
+      # from these two. The blueprint names them; set the values in the Render
+      # dashboard. Without both, AdminSeed is a no-op and the console has no
+      # account to sign in with.
+      - key: HOPA_ADMIN_EMAIL
+        sync: false
+      - key: HOPA_ADMIN_PASSWORD
+        sync: false
       - key: HOPA_FCM_PROJECT
         sync: false
       - key: HOPA_FCM_CREDENTIALS
