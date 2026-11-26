@@ -48,7 +48,17 @@ internal class BackendHandler(
     override fun handle(type: String, message: JsonObject): Boolean = when (type) {
         "backend.pair" -> handlePair(message)
         "backend.pair.cancel" -> handleCancel(message)
+        "backend.status" -> handleStatus(message)
         else -> false
+    }
+
+    private fun handleStatus(message: JsonObject): Boolean {
+        val id = message.text("id")
+        // `status()` may do an HTTP call; never block the stdin loop on it.
+        scope.launch {
+            io.send(Protocol.backendStatus(id = id, status = gateways.status()))
+        }
+        return true
     }
 
     private fun handlePair(message: JsonObject): Boolean {

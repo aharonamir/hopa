@@ -19,6 +19,7 @@ import com.hopa.sidecar.store.HandoffTask
 import com.hopa.sidecar.store.HistoryEntry
 import com.hopa.sidecar.store.UsageStats
 import com.hopa.sidecar.capabilities.CapabilitiesSummary
+import com.hopa.sidecar.backend.GatewayStatus
 import com.hopa.sidecar.backend.QrPayload
 import com.hopa.agent.recipe.Recipe
 import com.hopa.stores.Skill
@@ -433,6 +434,22 @@ object Protocol {
         put("type", "backend.pair.cancel")
         put("id", id)
         put("cancelled", cancelled)
+    }
+
+    /**
+     * The engine's view of its gateway, as the reply to a `backend.status`
+     * request (`id` set) or as an event on change (`id` omitted). Identifiers
+     * only; never a token, a key or a link.
+     */
+    fun backendStatus(id: String? = null, status: GatewayStatus): JsonObject = buildJsonObject {
+        put("type", "backend.status")
+        if (id != null) put("id", id)
+        put("paired", status.paired)
+        status.deviceId?.let { put("deviceId", it) }
+        status.householdId?.let { put("householdId", it) }
+        put("online", status.online)
+        put("phoneOnline", status.phoneOnline)
+        status.phoneDeviceId?.let { put("phoneDeviceId", it) }
     }
 
     fun deviceRequest(id: String, op: String, fields: JsonObjectBuilder.() -> Unit): JsonObject =

@@ -18,7 +18,7 @@ graph live in `core/`.
 | `turn/` | one turn: `TurnEngine`, `TurnOutcome`, `TurnRecorder`, `RuntimeConfig`, `ScriptedModel`, `SidecarCatalog`, `SystemClock` |
 | `device/` | this PC as a device: `HostDevice`, `HeadlessDevice`, `HostSystem`, `WindowsIntents`, `WindowsPathSelector` |
 | `store/` | what lives on disk: conversations, records, tasks, pending approvals, attachments, memory, skills |
-| `backend/` | the backend link: `BackendAdmission`, `BackendGateway`, `BackendSessionStore`, `GatewayHost`, `EngineTaskRunner`, `ContentKey`, `QrRender` |
+| `backend/` | the backend link: `BackendAdmission`, `BackendGateway`, `BackendSessionStore`, `GatewayHost`, `GatewayStatus`, `PhoneDirectory`, `EngineTaskRunner`, `ContentKey`, `QrRender` |
 | `approval/` | who allowed an action: `HostApproval`, `DenyAllApproval` |
 
 ## Message families
@@ -37,9 +37,9 @@ graph live in `core/`.
 | `capabilities.summary` | `CapabilitiesHandler` |
 | `configure` | `ConfigHandler` |
 | `task.*` | `TaskHandler` |
-| `device.result`, `gateway.state` | `DeviceHandler` |
+| `device.result` | `DeviceHandler` |
 | `approval.result` | `ApprovalHandler` |
-| `backend.pair` | `BackendHandler` |
+| `backend.pair`, `backend.pair.cancel`, `backend.status` | `BackendHandler` |
 | `hello`, `shutdown`, unknown | `Dispatcher` |
 
 ## Run

@@ -7,6 +7,7 @@ import com.hopa.sidecar.backend.BackendSession
 import com.hopa.sidecar.backend.BackendSessionStore
 import com.hopa.sidecar.backend.EngineTaskRunner
 import com.hopa.sidecar.backend.GatewayHost
+import com.hopa.sidecar.backend.PhoneDirectory
 import com.hopa.sidecar.backend.backendContentKey
 import com.hopa.sidecar.device.HostDevice
 import com.hopa.sidecar.turn.TurnEngine
@@ -75,6 +76,7 @@ internal fun runProtocol(options: CliOptions) {
         cancelTurn = engine::cancel,
     )
     engine.onTurnEnd = runner::complete
+    val phones = PhoneDirectory()
     val gateways = GatewayHost(
         io = io,
         store = store,
@@ -82,6 +84,9 @@ internal fun runProtocol(options: CliOptions) {
         sessionStore = sessionStore,
         runner = runner,
         scope = backendScope,
+        config = config,
+        phones = phones,
+        onStatus = io::send,
     )
 
     fun startStoredSession(): Boolean {
@@ -149,7 +154,7 @@ internal fun runProtocol(options: CliOptions) {
             ConfigHandler(io, config),
             TaskHandler(io, tasks),
             BrowserHandler(browser),
-            DeviceHandler(io, device, config),
+            DeviceHandler(io, device),
             ApprovalHandler(io, approval, config),
             BackendHandler(io, dataDir, sessionStore, gateways, backendScope),
         ),

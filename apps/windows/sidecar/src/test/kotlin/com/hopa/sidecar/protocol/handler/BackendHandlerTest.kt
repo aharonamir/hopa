@@ -6,6 +6,7 @@ import com.hopa.sidecar.backend.BackendAdmission
 import com.hopa.sidecar.backend.BackendSession
 import com.hopa.sidecar.backend.BackendSessionStore
 import com.hopa.sidecar.backend.GatewayStarter
+import com.hopa.sidecar.backend.GatewayStatus
 import com.hopa.sidecar.protocol.Protocol.text
 import com.hopa.sidecar.protocol.Protocol.type
 import com.hopa.sidecar.protocol.Stdio
@@ -192,6 +193,60 @@ class BackendHandlerTest {
         }
     }
 
+    @Test
+    fun `backend status echoes the request id and reports the gateway status`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val out = ByteArrayOutputStream()
+        val err = ByteArrayOutputStream()
+        val originalOut = System.out
+        val originalErr = System.err
+        val status = GatewayStatus(
+            paired = true,
+            deviceId = "d1",
+            householdId = "h1",
+            online = true,
+            phoneOnline = true,
+            phoneDeviceId = "phone-1",
+        )
+        val gateways = object : GatewayStarter {
+            override fun start(session: BackendSession, contentKey: ByteArray) = Unit
+            override suspend fun status(): GatewayStatus = status
+        }
+        try {
+            System.setOut(PrintStream(out, true, StandardCharsets.UTF_8))
+            System.setErr(PrintStream(err, true, StandardCharsets.UTF_8))
+            val handler = BackendHandler(
+                io = Stdio(),
+                dataDir = Files.createTempDirectory("hopa-status"),
+                sessionStore = BackendSessionStore(Files.createTempDirectory("hopa-status-store").resolve("session.json")),
+                gateways = gateways,
+                scope = scope,
+            )
+
+            assertTrue(handler.handle("backend.status", statusMessage("s-1")))
+
+            awaitUntil {
+                out.toString(StandardCharsets.UTF_8).lineSequence().any { it.contains("\"backend.status\"") }
+            }
+            val reply = out.toString(StandardCharsets.UTF_8).lineSequence()
+                .filter { it.isNotBlank() }
+                .map { Json.parseToJsonElement(it) as JsonObject }
+                .first { it.type() == "backend.status" }
+
+            assertEquals("s-1", reply.text("id"))
+            assertEquals("true", reply.text("paired"))
+            assertEquals("d1", reply.text("deviceId"))
+            assertEquals("h1", reply.text("householdId"))
+            assertEquals("true", reply.text("online"))
+            assertEquals("true", reply.text("phoneOnline"))
+            assertEquals("phone-1", reply.text("phoneDeviceId"))
+        } finally {
+            scope.cancel()
+            System.setOut(originalOut)
+            System.setErr(originalErr)
+        }
+    }
+
     private fun pairMessage(id: String, url: String, name: String = "Studio"): JsonObject = buildJsonObject {
         put("type", "backend.pair")
         put("id", id)
@@ -201,6 +256,11 @@ class BackendHandlerTest {
 
     private fun cancelMessage(id: String): JsonObject = buildJsonObject {
         put("type", "backend.pair.cancel")
+        put("id", id)
+    }
+
+    private fun statusMessage(id: String): JsonObject = buildJsonObject {
+        put("type", "backend.status")
         put("id", id)
     }
 
